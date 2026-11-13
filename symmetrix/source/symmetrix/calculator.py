@@ -27,7 +27,7 @@ from ase.calculators.calculator import (
 )
 from ase.stress import full_3x3_to_voigt_6_stress
 
-from . import family_registry, neighbor_graph, symmetrix
+from . import family_registry, mace_polar_batch, neighbor_graph, symmetrix
 from .corrections import CorrectionPipeline, D3Correction
 from .mace_alchemical import (
     expand_alchemical_topology,
@@ -1826,8 +1826,7 @@ class Symmetrix(Calculator):
                 (canonical_streamed_edges == "auto" or streamed_edges_unset)
                 and bool(getattr(self.evaluator, "supports_factorized", False))
                 and self._default_execution_space_is_device()
-                and family_registry.routing_of(self._family_entry, "direct")
-                is not None
+                and family_registry.routing_of(self._family_entry, "direct") is not None
             )
             if device_direct:
                 selected_routing = "direct"
@@ -4334,6 +4333,10 @@ class Symmetrix(Calculator):
         """Return the complete polar stress produced by libsymmetrix."""
 
         return np.asarray(seeds["stress"], dtype=np.float64).reshape(-1, 3, 3)
+
+    # Batched evaluation of independent structures (mace_polar_batch).
+    calculate_polar_batch = mace_polar_batch.calculate_polar_batch
+    _add_polar_batch_corrections = mace_polar_batch.add_corrections
 
     def _polar_dipole_output(self):
         """Return the PolarMACE program's dipole output for this evaluation.
