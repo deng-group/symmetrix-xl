@@ -544,6 +544,8 @@ public:
     // ([nodes, 1]; empty means one per node), in the MLP's packed order.
     std::vector<double> mlp_energy_parameter_gradients(
         Kokkos::View<const Precision**, Kokkos::LayoutRight> node_seed = {});
+    std::vector<double> mlp_parameters() const;
+    void set_mlp_parameters(const std::vector<double>& parameters);
     void prepare(int nodes);
     std::size_t uvu_workspace_replacement_count() const
     {
@@ -887,6 +889,11 @@ public:
         return field_updates_[static_cast<std::size_t>(step)];
     }
     PolarLocalElectronReadoutKokkosT<Precision>& local_electron_readout()
+    {
+        return local_electron_readout_;
+    }
+    const PolarLocalElectronReadoutKokkosT<Precision>&
+    local_electron_readout() const
     {
         return local_electron_readout_;
     }

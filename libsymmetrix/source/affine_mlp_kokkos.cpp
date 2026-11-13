@@ -943,6 +943,36 @@ std::size_t AffineMLPKokkosT<Precision>::parameter_count() const
 }
 
 template<typename Precision>
+void AffineMLPKokkosT<Precision>::set_parameters(
+    Kokkos::View<const Precision*> packed)
+{
+    if(packed.extent(0)!=parameter_count())
+        throw std::invalid_argument(
+            "Kokkos affine MLP parameter vector has the wrong size.");
+    std::size_t offset=0;
+    for(int layer=0;layer<types.extent_int(0);++layer) {
+        if(types(layer)==SiLU) continue;
+        auto weight=weights(layer);
+        auto bias=biases(layer);
+        const std::size_t weight_count=weight.size();
+        Kokkos::View<const Precision**,Kokkos::LayoutRight,
+            Kokkos::MemoryUnmanaged> weight_source(
+                packed.data()+offset,weight.extent(0),weight.extent(1));
+        Kokkos::deep_copy(weight,weight_source);
+        offset+=weight_count;
+        Kokkos::deep_copy(bias,Kokkos::subview(
+            packed,Kokkos::make_pair(offset,offset+bias.extent(0))));
+        offset+=bias.extent(0);
+    }
+    Kokkos::deep_copy(packed_runtime_parameter_storage,packed);
+    // Derived copies of the first and last Linear weights are rebuilt on
+    // their next use.
+    conditioned_input_size=-1;
+    final_linear_weight_phi_major_input_size=-1;
+    Kokkos::fence("Replace affine MLP parameters");
+}
+
+template<typename Precision>
 void AffineMLPKokkosT<Precision>::accumulate_parameter_gradients(
     Kokkos::View<const Precision**,Kokkos::LayoutRight> input,
     Kokkos::View<const Precision**,Kokkos::LayoutRight> output_adjoint,

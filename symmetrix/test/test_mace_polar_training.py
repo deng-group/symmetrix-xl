@@ -96,3 +96,128 @@ def test_local_electron_mlp_gradients_match_finite_differences(
         offset += count
     assert offset == len(gradients)
     assert checked >= 8
+
+
+def _labelled(model_path, seed):
+    """Structures labelled by the model itself, shifted so the loss is nonzero."""
+
+    rng = np.random.default_rng(seed)
+    structures = []
+    base = _structures()
+    for name in ("isolated", "periodic", "isolated", "periodic"):
+        atoms = base[name].copy()
+        atoms.rattle(0.03, seed=int(rng.integers(1 << 30)))
+        probe = atoms.copy()
+        probe.calc = Symmetrix(str(model_path), dtype="float64")
+        atoms.info["REF_energy"] = probe.get_potential_energy() + rng.normal(0, 0.2)
+        atoms.arrays["REF_forces"] = probe.get_forces() + rng.normal(
+            0, 0.1, (len(atoms), 3)
+        )
+        structures.append(atoms)
+    return structures
+
+
+def test_set_parameters_matches_a_model_with_those_weights(polar_model_path, tmp_path):
+    from symmetrix.polar_training import MacePolarTrainer
+
+    trainer = MacePolarTrainer(polar_model_path)
+    rng = np.random.default_rng(5)
+    trainer.set_parameters(
+        trainer.parameters * (1 + 0.05 * rng.standard_normal(trainer.parameters.size))
+    )
+    path = tmp_path / "trained.json"
+    trainer.save_model(path)
+    atoms = _structures()["periodic"]
+    probe = atoms.copy()
+    probe.calc = trainer.calculator
+    assert probe.get_potential_energy() == pytest.approx(
+        _energy(str(path), atoms), abs=1e-10
+    )
+
+
+def test_batch_node_seeds_select_each_structure(polar_model_path):
+    calculator = Symmetrix(str(polar_model_path), dtype="float64")
+    group = [s for s in _labelled(polar_model_path, 1) if s.pbc.any()]
+    calculator.calculate_polar_batch(group, ["energy"])
+    singles = []
+    for atoms in group:
+        calculator.calculate_polar_batch([atoms], ["energy"])
+        singles.append(
+            np.asarray(calculator.evaluator._local_electron_mlp_energy_gradients())
+        )
+    calculator.calculate_polar_batch(group, ["energy"])
+    offset = 0
+    for atoms, single in zip(group, singles):
+        seed = np.zeros(sum(len(a) for a in group))
+        seed[offset : offset + len(atoms)] = 1.0
+        offset += len(atoms)
+        np.testing.assert_allclose(
+            calculator.evaluator._local_electron_mlp_energy_gradients(seed),
+            single,
+            rtol=1e-9,
+            atol=1e-11,
+        )
+
+
+@pytest.mark.parametrize(
+    "weights", ((1.0, 0.0), (0.0, 1.0), (1.0, 10.0)), ids=("energy", "forces", "both")
+)
+def test_loss_gradient_matches_a_directional_difference(polar_model_path, weights):
+    from symmetrix.polar_training import MacePolarTrainer
+
+    energy_weight, forces_weight = weights
+    trainer = MacePolarTrainer(
+        polar_model_path, energy_weight=energy_weight, forces_weight=forces_weight
+    )
+    structures = _labelled(polar_model_path, 2)
+    _, gradient = trainer.loss_and_gradient(structures)
+    theta = trainer.parameters
+    direction = np.random.default_rng(3).standard_normal(theta.size)
+    direction /= np.linalg.norm(direction)
+    step = 1e-4
+    losses = []
+    for sign in (1.0, -1.0):
+        trainer.set_parameters(theta + sign * step * direction)
+        losses.append(trainer.loss(structures)["loss"])
+    trainer.set_parameters(theta)
+    expected = (losses[0] - losses[1]) / (2 * step)
+    assert gradient @ direction == pytest.approx(expected, rel=1e-4, abs=1e-9)
+
+
+def test_training_approaches_a_teacher_model_and_saves_it(polar_model_path, tmp_path):
+    from symmetrix.polar_training import MacePolarTrainer
+
+    # Labels from the same model with perturbed MLP weights, which the
+    # trainable parameters can fit exactly.
+    teacher = MacePolarTrainer(polar_model_path)
+    rng = np.random.default_rng(0)
+    teacher.set_parameters(
+        teacher.parameters * (1 + 0.2 * rng.standard_normal(teacher.parameters.size))
+    )
+    teacher_path = tmp_path / "teacher.json"
+    teacher.save_model(teacher_path)
+    structures = []
+    for index, atoms in enumerate([*_structures().values()] * 2):
+        atoms = atoms.copy()
+        atoms.rattle(0.03, seed=index)
+        probe = atoms.copy()
+        probe.calc = Symmetrix(str(teacher_path), dtype="float64")
+        atoms.info["REF_energy"] = probe.get_potential_energy()
+        atoms.arrays["REF_forces"] = probe.get_forces()
+        structures.append(atoms)
+
+    trainer = MacePolarTrainer(polar_model_path, learning_rate=3e-4)
+    first = trainer.loss(structures)["loss"]
+    for _ in range(20):
+        trainer.step(structures)
+    assert trainer.loss(structures)["loss"] < 0.1 * first
+    assert len(trainer.history) == 20
+
+    path = tmp_path / "trained.json"
+    trainer.save_model(path)
+    for atoms in structures[:2]:
+        probe = atoms.copy()
+        probe.calc = trainer.calculator
+        assert probe.get_potential_energy() == pytest.approx(
+            _energy(str(path), atoms), abs=1e-10
+        )

@@ -90,6 +90,8 @@ public:
         Kokkos::View<Precision**,Kokkos::LayoutRight> input_adjoint);
     // Number of trainable parameters, in packed_runtime_parameters() order.
     std::size_t parameter_count() const;
+    // Replaces every parameter from a packed vector in that order.
+    void set_parameters(Kokkos::View<const Precision*> packed);
     // Adds d(sum over samples of output_adjoint . output)/d(parameters) to
     // gradients, in packed_runtime_parameters() order. Replays the forward
     // pass on input, so the tape of an earlier forward pass is replaced.

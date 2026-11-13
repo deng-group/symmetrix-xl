@@ -1,3 +1,4 @@
+#include <optional>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -1406,13 +1407,37 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
     cls.def_property_readonly("polar_whole_model_batch_count",
         &Evaluator::whole_model_batch_count);
     cls.def("_local_electron_mlp_energy_gradients",
-        [] (Evaluator& evaluator) {
-            return evaluator.polar_deltas().local_electron_readout()
-                .mlp_energy_parameter_gradients();
+        [] (Evaluator& evaluator,
+            std::optional<py::array_t<double,
+                py::array::c_style | py::array::forcecast>> node_seed) {
+            auto& readout = evaluator.polar_deltas().local_electron_readout();
+            if (!node_seed)
+                return readout.mlp_energy_parameter_gradients();
+            const auto& seed = *node_seed;
+            Kokkos::View<Precision**, Kokkos::LayoutRight> view(
+                "polar local mlp node seed", seed.size(), 1);
+            auto host = Kokkos::create_mirror_view(view);
+            for (py::ssize_t index = 0; index < seed.size(); ++index)
+                host(index, 0) = static_cast<Precision>(seed.data()[index]);
+            Kokkos::deep_copy(view, host);
+            return readout.mlp_energy_parameter_gradients(view);
         },
-        "Gradient of the last evaluation's summed local-electron energy "
-        "with respect to the local-electron MLP parameters (Linear weight "
-        "then bias, LayerNorm gamma then beta, in layer order).");
+        py::arg("node_seed") = py::none(),
+        "Gradient of the last evaluation's local-electron energy, summed "
+        "over nodes with weights node_seed (default one), with respect to "
+        "the local-electron MLP parameters (Linear weight then bias, "
+        "LayerNorm gamma then beta, in layer order).");
+    cls.def("_local_electron_mlp_parameters",
+        [] (const Evaluator& evaluator) {
+            return evaluator.polar_deltas().local_electron_readout()
+                .mlp_parameters();
+        });
+    cls.def("_set_local_electron_mlp_parameters",
+        [] (Evaluator& evaluator, const std::vector<double>& parameters) {
+            evaluator.polar_deltas().local_electron_readout()
+                .set_mlp_parameters(parameters);
+        },
+        py::arg("parameters"));
 
     cls.def_property_readonly("polar_whole_model_transaction_count",
         &Evaluator::whole_model_transaction_count);

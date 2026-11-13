@@ -376,6 +376,30 @@ PolarLocalElectronReadoutKokkosT<Precision>::mlp_energy_parameter_gradients(
 }
 
 template<typename Precision>
+std::vector<double>
+PolarLocalElectronReadoutKokkosT<Precision>::mlp_parameters() const
+{
+    auto host = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mlp_.packed_runtime_parameters());
+    return std::vector<double>(host.data(), host.data() + host.extent(0));
+}
+
+template<typename Precision>
+void PolarLocalElectronReadoutKokkosT<Precision>::set_mlp_parameters(
+    const std::vector<double>& parameters)
+{
+    Kokkos::View<Precision*> packed(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing,
+            "polar local mlp parameters"),
+        parameters.size());
+    auto host = Kokkos::create_mirror_view(packed);
+    for (std::size_t index = 0; index < parameters.size(); ++index)
+        host(index) = static_cast<Precision>(parameters[index]);
+    Kokkos::deep_copy(packed, host);
+    mlp_.set_parameters(packed);
+}
+
+template<typename Precision>
 void PolarLocalElectronReadoutKokkosT<Precision>::evaluate(
     Kokkos::View<const Precision**, Kokkos::LayoutRight> node_features,
     Kokkos::View<const Precision**, Kokkos::LayoutRight> field_features,
