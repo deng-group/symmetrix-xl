@@ -735,7 +735,9 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
             chain.e3linear_diagnostics().fallback_count;
         const std::size_t polar_reverse_before=chain.resident_reverse_count();
         this->set_retain_layer_features(true);
-        this->compute_prepared_factorized_positions(
+        // The chain needs the retained features only. With forces, the
+        // backbone is evaluated again below with the chain's seed.
+        this->compute_prepared_factorized_positions_forward(
             request.graph_generation,request.positions);
 
         typename symmetrix::mace_polar::PolarDeltaChainKokkosT<Precision>::Inputs
@@ -981,7 +983,9 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
     ++whole_model_batch_count_;
     try {
         this->set_retain_layer_features(true);
-        this->compute_prepared_factorized_positions(
+        // The chain needs the retained features only. With forces, the
+        // backbone is evaluated again below with the chain's seed.
+        this->compute_prepared_factorized_positions_forward(
             request.graph_generation,request.positions);
 
         typename PolarDeltaChainKokkosT<Precision>::Inputs inputs;
