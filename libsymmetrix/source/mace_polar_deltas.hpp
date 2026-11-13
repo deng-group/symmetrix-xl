@@ -539,6 +539,11 @@ public:
         return dot_products_v_;
     }
     AffineMLPKokkosT<Precision>& mlp() { return mlp_; }
+    // Gradient of the summed local-electron energy of the last evaluation
+    // with respect to the MLP parameters, weighted per node by node_seed
+    // ([nodes, 1]; empty means one per node), in the MLP's packed order.
+    std::vector<double> mlp_energy_parameter_gradients(
+        Kokkos::View<const Precision**, Kokkos::LayoutRight> node_seed = {});
     void prepare(int nodes);
     std::size_t uvu_workspace_replacement_count() const
     {

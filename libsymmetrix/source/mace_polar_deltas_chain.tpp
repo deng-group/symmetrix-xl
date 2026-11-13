@@ -349,6 +349,33 @@ void PolarLocalElectronReadoutKokkosT<Precision>::prepare(const int nodes)
 }
 
 template<typename Precision>
+std::vector<double>
+PolarLocalElectronReadoutKokkosT<Precision>::mlp_energy_parameter_gradients(
+    Kokkos::View<const Precision**, Kokkos::LayoutRight> node_seed)
+{
+    const int nodes = static_cast<int>(invariants_.extent(0));
+    if (nodes == 0 || invariants_.extent(1) == 0)
+        throw std::logic_error(
+            "MLP parameter gradients need an evaluated local-electron readout.");
+    Kokkos::View<Precision**, Kokkos::LayoutRight> seed(
+        "polar local mlp gradient seed", nodes, 1);
+    if (node_seed.data() == nullptr)
+        Kokkos::deep_copy(seed, Precision(1));
+    else {
+        require_rows<Precision>(node_seed, 1, "local-electron node seed");
+        if (static_cast<int>(node_seed.extent(0)) != nodes)
+            throw std::invalid_argument(
+                "The local-electron node seed must have one row per node.");
+        Kokkos::deep_copy(seed, node_seed);
+    }
+    Kokkos::View<Precision*> gradients(
+        "polar local mlp gradients", mlp_.parameter_count());
+    mlp_.accumulate_parameter_gradients(invariants_, seed, gradients);
+    auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gradients);
+    return std::vector<double>(host.data(), host.data() + host.extent(0));
+}
+
+template<typename Precision>
 void PolarLocalElectronReadoutKokkosT<Precision>::evaluate(
     Kokkos::View<const Precision**, Kokkos::LayoutRight> node_features,
     Kokkos::View<const Precision**, Kokkos::LayoutRight> field_features,

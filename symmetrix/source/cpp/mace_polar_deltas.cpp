@@ -1405,6 +1405,14 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
         "energies, stresses, and dipoles and per-atom forces.");
     cls.def_property_readonly("polar_whole_model_batch_count",
         &Evaluator::whole_model_batch_count);
+    cls.def("_local_electron_mlp_energy_gradients",
+        [] (Evaluator& evaluator) {
+            return evaluator.polar_deltas().local_electron_readout()
+                .mlp_energy_parameter_gradients();
+        },
+        "Gradient of the last evaluation's summed local-electron energy "
+        "with respect to the local-electron MLP parameters (Linear weight "
+        "then bias, LayerNorm gamma then beta, in layer order).");
 
     cls.def_property_readonly("polar_whole_model_transaction_count",
         &Evaluator::whole_model_transaction_count);
