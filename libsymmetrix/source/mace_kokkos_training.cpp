@@ -17,6 +17,28 @@
 #include "mace_kokkos.hpp"
 #include "mace_standard_m0.hpp"
 
+namespace symmetrix_direct_training {
+
+// Copies elements [offset, offset+count) of the packed parameter buffer into a
+// flat weight view. A named function, because nvcc rejects extended device
+// lambdas inside generic lambdas.
+template<typename ExecutionSpace, typename Destination, typename Parameters>
+void refresh_flat_weights(
+    const ExecutionSpace& space, const char* label,
+    const Destination destination, const Parameters parameters,
+    const std::size_t offset, const std::size_t count)
+{
+    Kokkos::parallel_for(
+        label,
+        Kokkos::RangePolicy<ExecutionSpace, Kokkos::IndexType<std::size_t>>(
+            space, 0, count),
+        KOKKOS_LAMBDA (const std::size_t index) {
+            destination.data()[index] = parameters(offset+index);
+        });
+}
+
+}  // namespace symmetrix_direct_training
+
 namespace {
 
 bool finite_double_bits(const double value)
@@ -1143,34 +1165,15 @@ void MACEKokkos<Precision>::refresh_direct_execution_weights()
             });
     }
 
-    {
-        // nvcc rejects extended device lambdas inside a generic lambda, so
-        // each flat group is refreshed in its own block.
-        const auto& group = direct_parameter_gradient_group("H2_weights_for_H1");
-        const std::size_t offset = group.offset;
-        const auto destination = H2_weights_for_H1;
-        Kokkos::parallel_for(
-            "Refresh direct flat weights",
-            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
-                Kokkos::IndexType<std::size_t>>(
-                factorized_execution_space, 0, group.elements),
-            KOKKOS_LAMBDA (const std::size_t index) {
-                destination.data()[index] = parameters(offset+index);
-            });
-    }
-    {
-        const auto& group = direct_parameter_gradient_group("H2_weights_for_M1");
-        const std::size_t offset = group.offset;
-        const auto destination = H2_weights_for_M1;
-        Kokkos::parallel_for(
-            "Refresh direct flat weights",
-            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
-                Kokkos::IndexType<std::size_t>>(
-                factorized_execution_space, 0, group.elements),
-            KOKKOS_LAMBDA (const std::size_t index) {
-                destination.data()[index] = parameters(offset+index);
-            });
-    }
+    const auto refresh_flat = [&] (
+        const std::string& name, const auto destination) {
+        const auto& group = direct_parameter_gradient_group(name);
+        symmetrix_direct_training::refresh_flat_weights(
+            factorized_execution_space, "Refresh direct flat weights",
+            destination, parameters, group.offset, group.elements);
+    };
+    refresh_flat("H2_weights_for_H1", H2_weights_for_H1);
+    refresh_flat("H2_weights_for_M1", H2_weights_for_M1);
     {
         const auto& group = direct_parameter_gradient_group("H2_weights_for_H1");
         const auto reverse = H2_weights_for_H1_reverse;
