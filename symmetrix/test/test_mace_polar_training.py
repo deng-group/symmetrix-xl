@@ -221,3 +221,30 @@ def test_training_approaches_a_teacher_model_and_saves_it(polar_model_path, tmp_
         assert probe.get_potential_energy() == pytest.approx(
             _energy(str(path), atoms), abs=1e-10
         )
+
+
+def test_steps_reuse_each_structures_neighbor_list(polar_model_path, monkeypatch):
+    import symmetrix.calculator as calculator_module
+    import symmetrix.neighbor_graph as neighbor_graph
+    from symmetrix.polar_training import MacePolarTrainer
+
+    structures = _labelled(polar_model_path, 6)
+    trainer = MacePolarTrainer(polar_model_path, learning_rate=1e-5)
+    builds = []
+    original = neighbor_graph.host_neighbor_list
+
+    def counted(*args, **kwargs):
+        builds.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(neighbor_graph, "host_neighbor_list", counted)
+    if hasattr(calculator_module, "host_neighbor_list"):
+        monkeypatch.setattr(calculator_module, "host_neighbor_list", counted)
+    trainer.step(structures)
+    # One topology per structure, shared by the reference and both displaced
+    # evaluations of the step.
+    assert len(builds) == len(structures)
+    builds.clear()
+    for _ in range(3):
+        trainer.step(structures)
+    assert builds == []

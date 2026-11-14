@@ -23,12 +23,23 @@ from __future__ import annotations
 
 import copy
 import json
+import weakref
 from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 
 from .calculator import Symmetrix
+
+# Key under which the calculator keeps one neighbor cache per trajectory.
+_SOURCE_KEY = "atombatch_source"
+
+
+class _Source:
+    """Identity of one training structure for the calculator's neighbor cache."""
+
+    __slots__ = ("__weakref__",)
+
 
 # Central-difference displacement along the normalized force residual, in A.
 _DISPLACEMENT = {"float64": 3e-4, "float32": 2e-3}
@@ -101,6 +112,11 @@ class MacePolarTrainer:
         self._second_moment = np.zeros_like(self._parameters)
         self.step_count = 0
         self.history: list[dict[str, float]] = []
+        # One source per training structure, keyed by object identity (ASE
+        # Atoms are not hashable) and checked through a weak reference, so the
+        # three evaluations of a step and every later step reuse that
+        # structure's neighbor topology until atoms leave the neighbor skin.
+        self._sources: dict[int, tuple[weakref.ref, _Source]] = {}
 
     @property
     def parameters(self) -> np.ndarray:
@@ -128,6 +144,18 @@ class MacePolarTrainer:
             )
         return results
 
+    def _source(self, atoms):
+        entry = self._sources.get(id(atoms))
+        if entry is not None and entry[0]() is atoms:
+            return entry[1]
+        source = _Source()
+        key = id(atoms)
+        self._sources[key] = (
+            weakref.ref(atoms, lambda _, k=key: self._sources.pop(k, None)),
+            source,
+        )
+        return source
+
     def _groups(self, structures):
         groups = {}
         for atoms in structures:
@@ -144,7 +172,10 @@ class MacePolarTrainer:
         """
         want_gradient = gradient
 
+        sources = [self._source(atoms) for atoms in structures]
         structures = [atoms.copy() for atoms in structures]
+        for atoms, source in zip(structures, sources):
+            atoms.info[_SOURCE_KEY] = source
         references = [
             (
                 float(_reference(atoms, self.energy_key, "info")),
