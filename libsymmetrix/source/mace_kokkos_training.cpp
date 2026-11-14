@@ -1143,10 +1143,12 @@ void MACEKokkos<Precision>::refresh_direct_execution_weights()
             });
     }
 
-    const auto refresh_flat = [&] (
-        const std::string& name, const auto destination) {
-        const auto& group = direct_parameter_gradient_group(name);
+    {
+        // nvcc rejects extended device lambdas inside a generic lambda, so
+        // each flat group is refreshed in its own block.
+        const auto& group = direct_parameter_gradient_group("H2_weights_for_H1");
         const std::size_t offset = group.offset;
+        const auto destination = H2_weights_for_H1;
         Kokkos::parallel_for(
             "Refresh direct flat weights",
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
@@ -1155,9 +1157,20 @@ void MACEKokkos<Precision>::refresh_direct_execution_weights()
             KOKKOS_LAMBDA (const std::size_t index) {
                 destination.data()[index] = parameters(offset+index);
             });
-    };
-    refresh_flat("H2_weights_for_H1", H2_weights_for_H1);
-    refresh_flat("H2_weights_for_M1", H2_weights_for_M1);
+    }
+    {
+        const auto& group = direct_parameter_gradient_group("H2_weights_for_M1");
+        const std::size_t offset = group.offset;
+        const auto destination = H2_weights_for_M1;
+        Kokkos::parallel_for(
+            "Refresh direct flat weights",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                Kokkos::IndexType<std::size_t>>(
+                factorized_execution_space, 0, group.elements),
+            KOKKOS_LAMBDA (const std::size_t index) {
+                destination.data()[index] = parameters(offset+index);
+            });
+    }
     {
         const auto& group = direct_parameter_gradient_group("H2_weights_for_H1");
         const auto reverse = H2_weights_for_H1_reverse;
