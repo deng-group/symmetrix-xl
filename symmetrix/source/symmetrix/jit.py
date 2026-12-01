@@ -3750,6 +3750,13 @@ def _preload_packaged_nvrtc_builtins(nvrtc_library: Path) -> str | None:
     if not candidates:
         return None
     selected = candidates[0]
+    if nvrtc_library not in _NVRTC_PRELOAD_HANDLES:
+        # gpulite looks for an already loaded library whose name starts with
+        # "libnvrtc"; load NVRTC itself before its builtins so that it finds
+        # NVRTC rather than libnvrtc-builtins, which lacks the NVRTC API.
+        _NVRTC_PRELOAD_HANDLES[nvrtc_library] = ctypes.CDLL(
+            str(nvrtc_library), mode=ctypes.RTLD_GLOBAL
+        )
     if selected not in _NVRTC_PRELOAD_HANDLES:
         # NVIDIA's NVRTC wheels do not give libnvrtc a sibling RUNPATH. NVRTC
         # later opens this library by SONAME, so retain a global handle first.
