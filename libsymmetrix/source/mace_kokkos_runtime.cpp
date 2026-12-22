@@ -37,7 +37,9 @@
 
 #include "tools_kokkos.hpp"
 #include "mace_kokkos.hpp"
+#include "foundation_pipeline_runtime.hpp"
 #include "device_backend.hpp"
+#include "mace_device_backend.hpp"
 #ifdef SYMMETRIX_ENABLE_METAL
 #include "metal_m0_module.hpp"
 #include "metal_r0_module.hpp"
@@ -46,11 +48,14 @@
 #include "metal_r1_module.hpp"
 #endif
 #include "kernel_launch_profile.hpp"
-#include "standard_m0.hpp"
-#include "standard_m1.hpp"
-#include "standard_r0.hpp"
+#include "mace_standard_m0.hpp"
+#include "mace_standard_m1.hpp"
+#include "mace_m1_dispatch.hpp"
+#include "mace_standard_r0.hpp"
 #include "jit_generation_version.hpp"
+#include "jit_r0_identity.hpp"
 #include "factorized_blas.hpp"
+#include "sha256.hpp"
 
 using Kokkos::ALL;
 using Kokkos::LayoutRight;
@@ -76,6 +81,128 @@ using ExecutionDeviceBackend = DeviceBackendTraits<Kokkos::HIP>;
 #endif
 
 namespace {
+
+std::string generated_r0_artifact_id(
+    const std::string_view contract_fingerprint,
+    const std::string_view structure_fingerprint,
+    const std::string_view precision,
+    const std::string_view backend,
+    const std::string_view target,
+    const int channels,
+    const int l_max,
+    const std::string_view edge_weight_mode,
+    const std::string_view schedule,
+    const int schedule_revision)
+{
+    const nlohmann::json identity = {
+        {"backend", backend},
+        {"channels", channels},
+        {"compatibility_version", symmetrix::execution::r0_compatibility_version},
+        {"contract_fingerprint", contract_fingerprint},
+        {"edge_weight_mode", edge_weight_mode},
+        {"floating_point_policy",
+#if defined(SYMMETRIX_FAST_MATH_ENABLED)
+            backend == "cuda" ? "cuda-fast-math" : "strict"},
+#else
+            "strict"},
+#endif
+        {"generation_revision",
+            symmetrix::execution::required_jit_generation_version},
+        {"harmonic_count", (l_max+1)*(l_max+1)},
+        {"l_max", l_max},
+        {"operator", "R0"},
+        {"precision", precision},
+        {"schedule", schedule},
+        {"schedule_revision", schedule_revision},
+        {"schema", "symmetrix.generated-operator-identity/1"},
+        {"structure_fingerprint", structure_fingerprint},
+        {"target", target},
+    };
+    sha256::Digest digest;
+    digest.update(identity.dump());
+    const auto fingerprint = digest.finish();
+    const auto precision_suffix = precision == "float32" ? "f32" : "f64";
+    return "generated-r0-gen"
+        +std::to_string(symmetrix::execution::required_jit_generation_version)
+        +"-"+std::string(backend)+"-"+precision_suffix+"-"
+        +fingerprint.substr(std::string_view("sha256:").size());
+}
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+struct R0DeviceScheduleExpectation {
+    int persistent_blocks_per_compute_unit;
+    int forward_extent_multiplier;
+    int forward_owners_per_block;
+    int coordinate_reverse_owners_per_block;
+    int density_threads_per_block;
+    int forward_threads_per_block;
+    int reverse_prepare_threads_per_block;
+    int coordinate_reverse_threads_per_block;
+    int density_persistent;
+    int forward_persistent;
+    int reverse_prepare_persistent;
+    int coordinate_reverse_persistent;
+};
+
+template<class Precision>
+R0DeviceScheduleExpectation expected_r0_device_schedule(
+    const std::string_view target,
+    const std::string_view schedule,
+    const int channels,
+    const int l_max)
+{
+    constexpr int threads_per_block = 256;
+    const int edge_vector_length = schedule == "receiver-edge32" ? 32 : 16;
+#ifdef KOKKOS_ENABLE_CUDA
+    static_cast<void>(target);
+    constexpr int cuda_static_shared_limit = 48*1024;
+    const int forward_scratch_bytes_per_team =
+        channels*(2*l_max+1)*sizeof(Precision);
+    const bool wide_fallback =
+        forward_scratch_bytes_per_team > cuda_static_shared_limit;
+    return {
+        std::is_same_v<Precision,float> ? 3 : 4,
+        wide_fallback ? channels : l_max+1,
+        wide_fallback ? threads_per_block : 1,
+        threads_per_block/edge_vector_length,
+        threads_per_block,
+        wide_fallback ? threads_per_block : 32,
+        threads_per_block,
+        threads_per_block,
+        0,
+        0,
+        0,
+        1,
+    };
+#else
+    const bool all_angular = std::is_same_v<Precision,float>;
+    const bool gfx1151 = target.substr(0, target.find(':')) == "gfx1151";
+    constexpr int hip_static_shared_limit = 64*1024;
+    const int forward_scratch_bytes_per_team =
+        channels*(2*l_max+1)*sizeof(Precision);
+    const bool wide_fallback =
+        forward_scratch_bytes_per_team > hip_static_shared_limit;
+    const int forward_owners = std::max(
+        1, std::min(
+            threads_per_block/32,
+            hip_static_shared_limit/forward_scratch_bytes_per_team));
+    return {
+        all_angular && gfx1151 ? 8 : 4,
+        all_angular || wide_fallback ? channels : l_max+1,
+        all_angular || wide_fallback ? threads_per_block : forward_owners,
+        threads_per_block/edge_vector_length,
+        threads_per_block,
+        threads_per_block,
+        threads_per_block,
+        threads_per_block,
+        1,
+        1,
+        1,
+        1,
+    };
+#endif
+}
+#endif
 
 std::size_t checked_extent_product(
     const std::string_view name,
@@ -159,6 +286,23 @@ void capture_packed_execution_tile(
                             (eta*components+component)*channels+channel;
                         destination[index] = host(local_receiver,q,column);
                     }
+}
+
+// The reported reason a declared fixed-workspace plan is not yet qualified:
+// the plan space never admits one without an explicit caller opt-in.
+std::string fixed_workspace_opt_in_reason()
+{
+    return "fixed-workspace execution requires explicit opt-in via "
+        "use_tiled_execution";
+}
+
+// The staged pipeline composes stage kernels that read retained harmonics
+// over the whole graph, so it cannot run a tiled or Y-only plan.
+std::string foundation_pipeline_plan_refusal(const std::string& plan)
+{
+    return "Foundation pipeline requires retained harmonics and untiled "
+           "execution; plan "+plan+" is refused under the staged pipeline. "
+           "Use execution_pipeline='whole-module'.";
 }
 
 template <typename Precision, typename StateView>
@@ -276,16 +420,54 @@ void MACEKokkos<Precision>::validate_graph_cardinality(
 
 template <typename Precision>
 MACEKokkos<Precision>::MACEKokkos(
-    std::string filename, std::string requested_head)
+    const SelectedMACEModel& selected,
+    const MACEModelKind expected_kind)
 {
+    const bool expected_model = selected.kind == expected_kind
+        || (expected_kind == MACEModelKind::mace
+            && selected.kind == MACEModelKind::mace_field);
+    if (!expected_model) {
+        if (selected.kind == MACEModelKind::mace_les)
+            throw std::invalid_argument(
+                "MACELES documents require the dedicated evaluator; use "
+                "MACELESKokkos.");
+        throw std::invalid_argument(
+            "MACE and MACEField documents require the base evaluator; use "
+            "MACEKokkos.");
+    }
+    has_les_section = selected.kind == MACEModelKind::mace_les;
+
     factorized_blas_context = std::make_unique<FactorizedBlasContext>();
-    load_from_json(filename, requested_head);
+    load_mace_backbone(selected);
     set_m1_polynomial_policy("automatic");
-    // Match the Python calculator: compact models use direct execution by
-    // default.  Direct still fails closed until its required RTC artifact is
-    // loaded; callers can explicitly request non-compiled/materialized modes.
-    if (supports_streamed_edges())
-        streamed_edges = MACEStreamedEdgesMode::direct;
+    // Match the Python calculator: every admitted model carries compact radial
+    // data and uses direct execution by default. Direct still fails closed
+    // until its required RTC artifact is loaded; the retired reference routes
+    // cannot be requested.
+    streamed_edges = ExecutionMode::direct;
+}
+
+template <typename Precision>
+MACEKokkos<Precision>::MACEKokkos(
+    std::string filename, std::string requested_head)
+  : MACEKokkos(
+        read_selected_mace_model(filename, requested_head),
+        MACEModelKind::mace)
+{
+    record_model_file_sha256(filename);
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::record_model_file_sha256(const std::string& filename)
+{
+    std::ifstream model_stream(filename, std::ios::binary);
+    if (!model_stream)
+        throw std::invalid_argument("MACE model file cannot be opened.");
+    const std::string model_bytes(
+        (std::istreambuf_iterator<char>(model_stream)),
+        std::istreambuf_iterator<char>());
+    model_file_sha256 =
+        symmetrix::foundation_pipeline::foundation_sha256_hex(model_bytes);
 }
 
 template <typename Precision>
@@ -317,17 +499,22 @@ void MACEKokkos<Precision>::reserve_execution_geometry_workspace(
         : static_cast<std::size_t>(num_edges);
     const bool compact_geometry =
         edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;
+    // The foundation-active pipeline owns its compact geometry stream: C
+    // never retains candidate radius/direction/xyz mirrors or global
+    // harmonic arrays. Only the candidate capacity bookkeeping remains.
+    const bool foundation_stream = direct_foundation_pipeline_enabled;
     if (num_edges <= execution_geometry_capacity_edges
-        && Y.extent(0) >= required_harmonic_edges*static_cast<std::size_t>(num_lm)
-        && (!tiled_workspace
-            || ((compact_geometry
-                    ? execution_prepared_unit_direction.extent(0)
-                    : execution_prepared_xyz.extent(0)) >= 3*tiled_edge_capacity
-                && execution_prepared_r.extent(0) >= tiled_edge_capacity
-                && (dual_layer_tiled_plan_active
-                    ? dual_layer_workspace_neigh_types.extent(0)
-                    : single_layer_workspace_neigh_types.extent(0))
-                    >= tiled_edge_capacity)))
+        && (foundation_stream
+            || (Y.extent(0) >= required_harmonic_edges*static_cast<std::size_t>(num_lm)
+                && (!tiled_workspace
+                    || ((compact_geometry
+                            ? execution_prepared_unit_direction.extent(0)
+                            : execution_prepared_xyz.extent(0)) >= 3*tiled_edge_capacity
+                        && execution_prepared_r.extent(0) >= tiled_edge_capacity
+                        && (dual_layer_tiled_plan_active
+                            ? dual_layer_workspace_neigh_types.extent(0)
+                            : single_layer_workspace_neigh_types.extent(0))
+                            >= tiled_edge_capacity)))))
         return;
 
     const int grown_capacity = execution_geometry_capacity_edges
@@ -361,23 +548,25 @@ void MACEKokkos<Precision>::reserve_execution_geometry_workspace(
     single_layer_workspace_neigh_types = {};
     dual_layer_workspace_neigh_types = {};
     execution_geometry_capacity_edges = 0;
-    if (compact_geometry) {
-        execution_prepared_unit_direction =
-            decltype(execution_prepared_unit_direction)(
+    if (!foundation_stream) {
+        if (compact_geometry) {
+            execution_prepared_unit_direction =
+                decltype(execution_prepared_unit_direction)(
+                    Kokkos::view_alloc(
+                        "Execution prepared unit direction",
+                        Kokkos::WithoutInitializing),
+                    3*geometry_edge_capacity);
+        } else {
+            execution_prepared_xyz = decltype(execution_prepared_xyz)(
                 Kokkos::view_alloc(
-                    "Execution prepared unit direction",
-                    Kokkos::WithoutInitializing),
+                    "Execution prepared xyz", Kokkos::WithoutInitializing),
                 3*geometry_edge_capacity);
-    } else {
-        execution_prepared_xyz = decltype(execution_prepared_xyz)(
-            Kokkos::view_alloc(
-                "Execution prepared xyz", Kokkos::WithoutInitializing),
-            3*geometry_edge_capacity);
+        }
+        execution_prepared_r = decltype(execution_prepared_r)(
+                Kokkos::view_alloc(
+                    "Execution prepared radii", Kokkos::WithoutInitializing),
+            geometry_edge_capacity);
     }
-    execution_prepared_r = decltype(execution_prepared_r)(
-            Kokkos::view_alloc(
-                "Execution prepared radii", Kokkos::WithoutInitializing),
-        geometry_edge_capacity);
     if (tiled_workspace) {
         const std::string workspace_label = dual_layer_tiled_plan_active
             ? "Dual-layer tiled neighbor types"
@@ -392,29 +581,31 @@ void MACEKokkos<Precision>::reserve_execution_geometry_workspace(
         else
             single_layer_workspace_neigh_types = workspace_neigh_types;
     }
-    if (!y_only_direct)
+    if (!foundation_stream && !y_only_direct)
         xyz_shuffled = decltype(xyz_shuffled)(
             Kokkos::view_alloc(
                 "Execution shuffled xyz", Kokkos::WithoutInitializing),
             3*edge_capacity);
-    Y = decltype(Y)(
-        Kokkos::view_alloc(
-            "Execution spherical harmonics", Kokkos::WithoutInitializing),
-        harmonic_capacity);
-    if (!y_only_direct) {
-        Y_grad = decltype(Y_grad)(
+    if (!foundation_stream) {
+        Y = decltype(Y)(
             Kokkos::view_alloc(
-                "Execution spherical harmonic gradients",
-                Kokkos::WithoutInitializing),
-            3*harmonic_capacity);
-        if (use_mh0_adjoint_reuse())
-            Y_grad_shuffled = Y_grad;
-        else
-            Y_grad_shuffled = decltype(Y_grad_shuffled)(
+                "Execution spherical harmonics", Kokkos::WithoutInitializing),
+            harmonic_capacity);
+        if (!y_only_direct) {
+            Y_grad = decltype(Y_grad)(
                 Kokkos::view_alloc(
-                    "Execution raw spherical harmonic gradients",
+                    "Execution spherical harmonic gradients",
                     Kokkos::WithoutInitializing),
                 3*harmonic_capacity);
+            if (use_mh0_adjoint_reuse())
+                Y_grad_shuffled = Y_grad;
+            else
+                Y_grad_shuffled = decltype(Y_grad_shuffled)(
+                    Kokkos::view_alloc(
+                        "Execution raw spherical harmonic gradients",
+                        Kokkos::WithoutInitializing),
+                    3*harmonic_capacity);
+        }
     }
     execution_geometry_capacity_edges = capacity;
     execution_geometry_planned_capacity_edges = capacity;
@@ -441,8 +632,9 @@ void MACEKokkos<Precision>::ensure_execution_result_capacity(
             ? dual_layer_workspace_planned_edge_capacity
             : single_layer_workspace_planned_edge_capacity)
         : static_cast<std::size_t>(std::max(num_edges, execution_planned_edges));
-    const std::size_t force_capacity = checked_extent_product(
-        "directed-force capacity", {std::size_t(3), edge_capacity});
+    const std::size_t force_capacity = direct_foundation_pipeline_enabled
+        ? 0 : checked_extent_product(
+            "directed-force capacity", {std::size_t(3), edge_capacity});
     const bool fits = node_energies_storage.extent(0) >= receiver_capacity
         && node_forces_storage.extent(0) >= force_capacity
         && (!tiled_workspace
@@ -498,9 +690,7 @@ void MACEKokkos<Precision>::ensure_execution_result_capacity(
     node_forces = Kokkos::subview(
         node_forces_storage,
         Kokkos::make_pair(
-            std::size_t(0), checked_extent_product(
-                "active directed forces",
-                {std::size_t(3), edge_capacity})));
+            std::size_t(0), force_capacity));
 }
 
 template <typename Precision>
@@ -512,12 +702,16 @@ std::size_t MACEKokkos<Precision>::execution_geometry_workspace_bytes() const
         +execution_prepared_reference_xyz_storage.size()
         +execution_prepared_displacements_storage.size()
         +execution_prepared_cell.size()+execution_prepared_inverse_cell.size()
-        +execution_prepared_electric_field.size())
+        +execution_prepared_electric_field.size()
+        +execution_prepared_batch_volumes.size()
+        +execution_prepared_batch_cells.size())
         +sizeof(int)*(execution_prepared_pbc.size()
             +execution_prepared_geometry_invalid.size()
+            +execution_prepared_batch_edge_shifts.size()
             +execution_prepared_edge_shifts_storage.size()
             +single_layer_workspace_neigh_types.size()
             +dual_layer_workspace_neigh_types.size())
+        +sizeof(std::int64_t)*execution_prepared_batch_edge_offsets.size()
         +sizeof(Precision)*(execution_prepared_unit_direction.size()
             +xyz_shuffled.size()+Y.size()+Y_grad.size()
             +(Y_grad_shuffled.data() == Y_grad.data()
@@ -556,6 +750,10 @@ MACEKokkos<Precision>::~MACEKokkos()
         decltype(execution_prepared_geometry_invalid)();
     execution_prepared_electric_field =
         decltype(execution_prepared_electric_field)();
+    execution_prepared_batch_edge_offsets = {};
+    execution_prepared_batch_volumes = {};
+    execution_prepared_batch_edge_shifts = {};
+    execution_prepared_batch_cells = {};
     xyz_shuffled = decltype(xyz_shuffled)();
     Y = decltype(Y)();
     Y_grad = decltype(Y_grad)();
@@ -565,16 +763,25 @@ MACEKokkos<Precision>::~MACEKokkos()
     node_energies_storage = {};
     node_forces_storage = {};
 
-    M0_monomials = Kokkos::View<Kokkos::View<int**,Kokkos::LayoutRight>*,Kokkos::SharedSpace>();
-    M0_weights = Kokkos::View<Kokkos::View<Precision***,Kokkos::LayoutRight>*,Kokkos::SharedSpace>();
-    M0_poly_spec = Kokkos::View<Kokkos::View<int**,Kokkos::LayoutRight>*,Kokkos::SharedSpace>();
-    M0_poly_coeff = Kokkos::View<Kokkos::View<Precision***,Kokkos::LayoutRight>*,Kokkos::SharedSpace>();
-    M0_poly_values = Kokkos::View<Kokkos::View<Precision***,Kokkos::LayoutRight>*,Kokkos::SharedSpace>();
-    M0_poly_adjoints = Kokkos::View<Kokkos::View<Precision***,Kokkos::LayoutRight>*,Kokkos::SharedSpace>();
+    M0_monomials = Kokkos::View<Kokkos::View<int**,Kokkos::LayoutRight>*,Kokkos::HostSpace>();
+    M0_weights = Kokkos::View<Kokkos::View<Precision***,Kokkos::LayoutRight>*,Kokkos::HostSpace>();
+    M0_poly_spec = Kokkos::View<Kokkos::View<int**,Kokkos::LayoutRight>*,Kokkos::HostSpace>();
+    M0_poly_coeff = Kokkos::View<Kokkos::View<Precision***,Kokkos::LayoutRight>*,Kokkos::HostSpace>();
+    M0_poly_values = Kokkos::View<Kokkos::View<Precision***,Kokkos::LayoutRight>*,Kokkos::HostSpace>();
+    M0_poly_adjoints = Kokkos::View<Kokkos::View<Precision***,Kokkos::LayoutRight>*,Kokkos::HostSpace>();
+    M0_poly_spec_device = decltype(M0_poly_spec_device)();
+    M0_poly_coeff_device = decltype(M0_poly_coeff_device)();
+    M0_poly_values_device = decltype(M0_poly_values_device)();
+    M0_poly_adjoints_device = decltype(M0_poly_adjoints_device)();
     standard_m0_module_weights = decltype(standard_m0_module_weights)();
 
-    A1_weights = Kokkos::View<Kokkos::View<Precision**,Kokkos::LayoutRight>*,Kokkos::SharedSpace>();
-    A1_weights_trans = Kokkos::View<Kokkos::View<Precision**,Kokkos::LayoutRight>*,Kokkos::SharedSpace>();
+    A1_weights = Kokkos::View<Kokkos::View<Precision**,Kokkos::LayoutRight>*,Kokkos::HostSpace>();
+    A1_weights_trans = Kokkos::View<Kokkos::View<Precision**,Kokkos::LayoutRight>*,Kokkos::HostSpace>();
+    A1_weights_device = decltype(A1_weights_device)();
+    A1_weights_trans_device = decltype(A1_weights_trans_device)();
+    A1_channel_tile_weights_device = decltype(A1_channel_tile_weights_device)();
+    A1_channel_tile_weights_trans_device =
+        decltype(A1_channel_tile_weights_trans_device)();
     A1_channel_tile_weights = decltype(A1_channel_tile_weights)();
     A1_channel_tile_weights_trans =
         decltype(A1_channel_tile_weights_trans)();
@@ -586,12 +793,6 @@ MACEKokkos<Precision>::~MACEKokkos()
     execution_final_projection = decltype(execution_final_projection)();
     factorized_workspace_arena = decltype(factorized_workspace_arena)();
     factorized_blas_context.reset();
-}
-
-template <typename Precision>
-bool MACEKokkos<Precision>::supports_streamed_edges() const
-{
-    return uses_compact_radial;
 }
 
 template <typename Precision>
@@ -607,9 +808,187 @@ bool MACEKokkos<Precision>::supports_fused_streamed_reverse() const
 template <typename Precision>
 bool MACEKokkos<Precision>::supports_factorized() const
 {
-    return supports_streamed_edges()
-        && num_LM > 0
+    return num_LM > 0
         && num_LM <= streamed_fused_max_num_LM;
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::supports_foundation_pipeline() const
+{
+    // Field-coupled models are admitted through the staged P -> field -> U
+    // legs; the concrete shape predicates stay in the policy setter, the
+    // runtime admission and the bundle-load registry admission.
+    return true;
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::admits_batched_a1_blas() const
+{
+#if defined(KOKKOS_ENABLE_CUDA) && defined(KOKKOSKERNELS_ENABLE_TPL_CUBLAS)
+    if constexpr (std::is_same_v<Kokkos::DefaultExecutionSpace,Kokkos::Cuda>) {
+        // Prepared execution keeps the second interaction on the device.  The
+        // route needs the full node-major layout, so a prepared channel-tiled
+        // Phi1 (a debug plan) is left to the fallback; the unprepared state is
+        // admitted because the binding report is queried before the first
+        // graph is sized, and the dispatch re-checks the layout it finds.  The
+        // extents must be *exact*: the node strides the batched call uses are
+        // num_lme*num_channels and num_lm*num_channels, which only describe the
+        // allocation when those extents match.
+        const bool full_layout =
+            (Phi1.extent_int(1) == 0 || Phi1.extent_int(1) == num_lme)
+            && (Phi1.extent_int(2) == 0 || Phi1.extent_int(2) == num_channels);
+        const bool a1_layout =
+            A1.extent_int(1) == 0 || A1.extent_int(1) == num_lm;
+        return factorized_blas_context != nullptr
+            && uses_prepared_execution(streamed_edges)
+            && num_channels > 0 && num_lme > 0 && num_lm > 0
+            && full_layout && a1_layout;
+    }
+#endif
+    return false;
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::admits_flattened_a1_blas(
+    const int num_nodes) const
+{
+#if defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (std::is_same_v<Kokkos::DefaultExecutionSpace,Kokkos::Cuda>) {
+        // A variant of the batched route, not a separate binding: it reuses the
+        // same dispatcher and the same shared-weight descriptor, and only the
+        // operand layout differs.  It is restricted to the prepared routing
+        // because the packing kernel and the GEMM share one stream, and field-
+        // coupled models keep the generic path, as the M1 device route does.
+        // The node threshold keeps the small graphs the batched call already
+        // serves well off the pack/unpack cost.
+        return admits_batched_a1_blas()
+            && uses_prepared_execution(streamed_edges)
+            && !has_field_coupling
+            && num_nodes >= a1_blas_flatten_min_nodes;
+    }
+#endif
+    return false;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::ensure_a1_blas_flatten_capacity(
+    const std::size_t input_elements,
+    const std::size_t output_elements)
+{
+    if (A1_blas_flatten_input.extent(0) >= input_elements
+        && A1_blas_flatten_output.extent(0) >= output_elements)
+        return;
+    factorized_execution_space.fence("Replace A1 flattened BLAS staging");
+    if (A1_blas_flatten_input.extent(0) < input_elements)
+        A1_blas_flatten_input = decltype(A1_blas_flatten_input)(
+            Kokkos::view_alloc(
+                "A1 flattened BLAS input", Kokkos::WithoutInitializing),
+            input_elements);
+    if (A1_blas_flatten_output.extent(0) < output_elements)
+        A1_blas_flatten_output = decltype(A1_blas_flatten_output)(
+            Kokkos::view_alloc(
+                "A1 flattened BLAS output", Kokkos::WithoutInitializing),
+            output_elements);
+}
+
+template <typename Precision>
+std::size_t MACEKokkos<Precision>::a1_blas_flatten_workspace_bytes() const
+{
+    return sizeof(Precision)*(
+        A1_blas_flatten_input.size()+A1_blas_flatten_output.size());
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::admits_m1_device_terms() const
+{
+#if defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (std::is_same_v<Kokkos::DefaultExecutionSpace,Kokkos::Cuda>) {
+        if (!m1_terms_ready || M1_term_count <= 0)
+            return false;
+        // Field-coupled models keep the generic implementation: the flattened
+        // terms are the same polynomial, but no device/host parity case for a
+        // field-coupled MH-0 model exists in the suite, so the route is not
+        // admitted for them until one does.
+        if (has_field_coupling)
+            return false;
+        if (m1_polynomial_policy != M1PolynomialPolicy::recompute)
+            return false;
+        if (!uses_prepared_execution(streamed_edges))
+            return false;
+        const int channels = num_channels;
+        const int harmonics = single_layer_readout ? num_LM : num_lm;
+        const auto polynomial_input = single_layer_readout ? H1 : A1;
+        // The unprepared state is admitted because the binding report is
+        // queried before the first graph is sized, and the dispatch re-checks
+        // the layouts it finds.  The kernel reads one input leaf per term and
+        // writes one output element, so the channel extents must be exact.
+        const bool input_layout =
+            (polynomial_input.extent_int(1) == 0
+                || polynomial_input.extent_int(1) >= harmonics)
+            && (polynomial_input.extent_int(2) == 0
+                || polynomial_input.extent_int(2) == channels);
+        const bool output_layout =
+            M1.extent_int(1) == 0 || M1.extent_int(1) == channels;
+        const bool term_layout =
+            M1_term_leaves.extent_int(0) >= M1_term_count
+            && M1_term_leaves.extent_int(1) >= 3
+            && M1_term_nodes.extent_int(0) >= M1_term_count
+            && M1_poly_coeff.extent_int(1) > 0
+            && M1_poly_coeff.extent_int(2) == channels;
+        return channels > 0 && harmonics > 0
+            && input_layout && output_layout && term_layout;
+    }
+#endif
+    return false;
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::admits_device_h2_stages() const
+{
+#if defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (std::is_same_v<Kokkos::DefaultExecutionSpace,Kokkos::Cuda>) {
+        const int channels = num_channels;
+        if (channels <= 0)
+            return false;
+        // Field-coupled models keep the generic implementation: the fused
+        // stages narrow the second-interaction arithmetic to the compute
+        // precision, and no device/host parity case for a field-coupled MH-0
+        // model exists in the suite, so the route is not admitted for them
+        // until one does.
+        if (has_field_coupling)
+            return false;
+        // The fused stages serve prepared execution only: the reference routing
+        // must keep running the generic kernels, so a parity comparison against
+        // it stays a comparison against a different implementation.
+        if (!uses_prepared_execution(streamed_edges))
+            return false;
+        // The unprepared state is admitted because the binding report is
+        // queried before the first graph is sized, and the dispatch re-checks
+        // the layouts it finds.  Both kernels read one input slice per node and
+        // write one output element per (node, channel), so those extents must
+        // be exact; the weight blocks are indexed by channels*channels.
+        const auto exact = [] (const auto& view, const int dim,
+                               const int expected) {
+            return view.extent_int(dim) == 0
+                || view.extent_int(dim) == expected;
+        };
+        const auto at_least = [] (const auto& view, const int dim,
+                                  const int needed) {
+            return view.extent_int(dim) == 0
+                || view.extent_int(dim) >= needed;
+        };
+        const int weight_entries = channels*channels;
+        return exact(H1, 2, channels) && exact(H1_adj, 2, channels)
+            && exact(M1, 1, channels) && exact(M1_adj, 1, channels)
+            && exact(H2, 1, channels) && exact(H2_adj, 1, channels)
+            && at_least(H1, 1, 1)
+            && at_least(H2_weights_for_H1, 1, weight_entries)
+            && at_least(H2_weights_for_M1, 0, weight_entries)
+            && at_least(H2_weights_for_H1_reverse, 1, weight_entries)
+            && at_least(H2_weights_for_M1_reverse, 0, weight_entries);
+    }
+#endif
+    return false;
 }
 
 template <typename Precision>
@@ -713,6 +1092,18 @@ int MACEKokkos<Precision>::execution_cuda_driver_version() const
 }
 
 template <typename Precision>
+void MACEKokkos<Precision>::validate_model_artifact_load(
+    const std::string_view loader) const
+{
+    try {
+        validate_model_capability(MACEModelCapability::metal_artifact);
+    } catch (const MACEModelCapabilityError& error) {
+        throw std::invalid_argument(
+            std::string(error.what())+" '"+std::string(loader)+"'.");
+    }
+}
+
+template <typename Precision>
 void MACEKokkos<Precision>::load_jit_cuda_plugin(
     std::string path, const int persistent_blocks_per_compute_unit)
 {
@@ -722,7 +1113,7 @@ void MACEKokkos<Precision>::load_jit_cuda_plugin(
         throw std::invalid_argument(
             "Execution CUDA plugins require a CUDA Kokkos execution space.");
     } else {
-        if (!uses_compact_radial || !factorized_has_model_contract
+        if (!factorized_has_model_contract
             || !factorized_model_payload_verified)
             throw std::invalid_argument(
                 "Execution CUDA plugins require a validated compact-v2 R1 contract.");
@@ -739,14 +1130,27 @@ void MACEKokkos<Precision>::load_jit_cuda_plugin(
         const auto& device = factorized_execution_space.cuda_device_prop();
         constexpr std::string_view precision_suffix =
             std::is_same_v<Precision,float> ? "f32" : "f64";
+        // The stage pipeline owns R1 reverse and renders no whole-model
+        // prepared-reverse schedule. Direct non-pipeline R1 remains strict.
+        const bool prepared_r1_v3_expected =
+            std::string_view(path).ends_with(".cubin")
+            && direct_foundation_enabled
+            && !direct_foundation_pipeline_enabled
+            && std::is_same_v<Precision,float>
+            && num_channels == 128
+            && l_max == 3
+            && L_max == 1;
         const std::string artifact_id = "jit-r1-gen"
             +std::to_string(symmetrix::execution::required_jit_generation_version)
             +"-"+std::string(precision_suffix)+"-"
             +factorized_model_contract_fingerprint.substr(
-                fingerprint_prefix.size(), 16);
+                fingerprint_prefix.size(), 16)
+            +(prepared_r1_v3_expected ? "-fr-shared-rt-64" : "");
         const std::uint32_t capabilities =
             SYMMETRIX_JIT_CUDA_R1_FORWARD_LAUNCH_V2
-            |SYMMETRIX_JIT_CUDA_R1_COORDINATE_REVERSE_LAUNCH_V2;
+            |SYMMETRIX_JIT_CUDA_R1_COORDINATE_REVERSE_LAUNCH_V2
+            |(prepared_r1_v3_expected
+                ? SYMMETRIX_JIT_CUDA_R1_PREPARED_EDGE_REVERSE_V3 : 0u);
         symmetrix::execution::CudaPluginExpectation expectation{
             artifact_id,
             factorized_model_contract_fingerprint,
@@ -826,7 +1230,7 @@ void MACEKokkos<Precision>::load_jit_hip_plugin(std::string path)
         throw std::invalid_argument(
             "Execution HIP plugins require a HIP Kokkos execution space.");
     } else {
-        if (!uses_compact_radial || !factorized_has_model_contract
+        if (!factorized_has_model_contract
             || !factorized_model_payload_verified)
             throw std::invalid_argument(
                 "Execution HIP plugins require a validated compact-v2 R1 contract.");
@@ -986,7 +1390,7 @@ void MACEKokkos<Precision>::load_m0_device_module(
         throw std::invalid_argument(
             "Execution M0 device modules require a device Kokkos execution space.");
     } else {
-        if (!uses_compact_radial || !standard_m0_has_model_contract
+        if (!standard_m0_has_model_contract
             || !m0_model_payload_verified)
             throw std::invalid_argument(
                 "Execution M0 device modules require a verified compact-v2 M0 contract.");
@@ -997,9 +1401,11 @@ void MACEKokkos<Precision>::load_m0_device_module(
             || m0_module_term_count <= 0)
             throw std::invalid_argument(
                 "Execution M0 device module weights are unavailable.");
-        if (schedule != "chunk32" && schedule != "table")
+        if (schedule != "chunk32" && schedule != "table"
+            && schedule != "tiled128x4-v1")
             throw std::invalid_argument(
-                "Execution M0 device schedule must be 'chunk32' or 'table'.");
+                "Execution M0 device schedule must be 'chunk32', 'table', or "
+                "'tiled128x4-v1'.");
         if (persistent_blocks_per_compute_unit <= 0
             || persistent_blocks_per_compute_unit > 32)
             throw std::invalid_argument(
@@ -1031,19 +1437,21 @@ void MACEKokkos<Precision>::load_m0_device_module(
             +(normalized.features.empty() ? std::string() : ":"+normalized.features);
         max_threads = device.maxThreadsPerBlock;
 #endif
+        const int schedule_revision = schedule == "chunk32" ? 3
+            : schedule == "tiled128x4-v1" ? 3 : 2;
         const std::string artifact_id = "jit-m0-gen"
             +std::to_string(symmetrix::execution::required_jit_generation_version)
             +"-"+std::string(precision_suffix)+"-"
             +standard_m0_model_structure_fingerprint.substr(
                 fingerprint_prefix.size(), 16)+"-c"+std::to_string(num_channels)
-            +"-"+schedule+"-"+target;
+            +"-"+schedule+"-r"+std::to_string(schedule_revision)+"-"+target;
         constexpr std::uint32_t capabilities =
             SYMMETRIX_JIT_OPERATOR_M0_FORWARD_V1
             |SYMMETRIX_JIT_OPERATOR_M0_REVERSE_V1
-            |SYMMETRIX_JIT_OPERATOR_M0_ALIAS_SAFE_V1
             |SYMMETRIX_JIT_OPERATOR_M0_SCALE_ADJOINT_V1
             |SYMMETRIX_JIT_OPERATOR_M0_RESPONSE_REVERSE_V1;
-        const symmetrix::execution::OperatorModuleExpectation expectation{
+        const bool tiled_schedule = schedule == "tiled128x4-v1";
+        symmetrix::execution::OperatorModuleExpectation expectation{
             SYMMETRIX_JIT_OPERATOR_KIND_M0_V1,
             artifact_id,
             standard_m0_model_structure_fingerprint,
@@ -1058,7 +1466,15 @@ void MACEKokkos<Precision>::load_m0_device_module(
             m0_correlation,
             m0_module_term_count,
             max_threads,
+            tiled_schedule ? 128 : 256,
         };
+        expectation.schedule_revision=schedule_revision;
+        expectation.channel_tile=tiled_schedule ? 128 : 1;
+        expectation.forward_node_tile=1;
+        expectation.forward_component_tile=tiled_schedule ? 1 : num_LM;
+        expectation.reverse_node_tile=tiled_schedule ? 4 : 1;
+        expectation.reverse_component_tile=tiled_schedule ? 1 : num_lm;
+        expectation.logical_tiles_per_block=tiled_schedule ? 1 : 256;
         auto loaded = symmetrix::execution::OperatorModule::load(
             std::move(path), expectation);
         factorized_execution_space.fence("Replace Execution M0 device module");
@@ -1113,12 +1529,12 @@ std::string MACEKokkos<Precision>::m0_device_module_schedule_name() const
 template <typename Precision>
 void MACEKokkos<Precision>::load_m0_host_plugin(std::string path)
 {
-    if constexpr (!symmetrix::standard_r0::host_execution_space<
+    if constexpr (!symmetrix::execution::host_execution_space<
             Kokkos::DefaultExecutionSpace>) {
         throw std::invalid_argument(
             "Execution M0 host plugins require a host Kokkos execution space.");
     } else {
-        if (!uses_compact_radial || !standard_m0_has_model_contract
+        if (!standard_m0_has_model_contract
             || !m0_model_payload_verified)
             throw std::invalid_argument(
                 "Execution M0 host plugins require a verified compact-v2 M0 contract.");
@@ -1139,7 +1555,7 @@ void MACEKokkos<Precision>::load_m0_host_plugin(std::string path)
             +"-"+std::string(suffix)+"-"
             +standard_m0_model_structure_fingerprint.substr(
                 fingerprint_prefix.size(), 16)
-            +"-c"+std::to_string(num_channels)+"-chunk32";
+            +"-c"+std::to_string(num_channels)+"-chunk32-r2";
         const symmetrix::execution::M0HostPluginExpectation expectation{
             artifact_id,
             standard_m0_model_structure_fingerprint,
@@ -1164,7 +1580,7 @@ void MACEKokkos<Precision>::load_m0_host_plugin(std::string path)
 template <typename Precision>
 bool MACEKokkos<Precision>::m0_host_plugin_ready() const
 {
-    return symmetrix::standard_r0::host_execution_space<
+    return symmetrix::execution::host_execution_space<
             Kokkos::DefaultExecutionSpace>
         && m0_host_plugin != nullptr && static_cast<bool>(*m0_host_plugin);
 }
@@ -1183,29 +1599,37 @@ std::string MACEKokkos<Precision>::m0_host_plugin_artifact_id() const
 }
 
 template <typename Precision>
-void MACEKokkos<Precision>::load_r0_device_module(
-    std::string path, const int persistent_blocks_per_compute_unit)
+void MACEKokkos<Precision>::load_m1_device_module(
+    std::string path, std::string schedule,
+    const int persistent_blocks_per_compute_unit)
 {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     if constexpr (!device_execution_space<Kokkos::DefaultExecutionSpace>) {
         throw std::invalid_argument(
-            "Execution R0 device modules require a device Kokkos execution space.");
+            "Execution M1 device modules require a device Kokkos execution space.");
     } else {
-        if (!uses_compact_radial || !standard_r0_has_model_contract
-            || !r0_model_payload_verified)
+        if (!m1_has_model_contract
+            || !m1_model_payload_verified
+            || generated_m1_module_weights.data() == nullptr)
             throw std::invalid_argument(
-                "Execution R0 device modules require a verified scalar-source R0 contract.");
+                "Execution M1 device modules require a verified compact-v2 M1 contract.");
+        if (m1_correlation <= 0 || m1_correlation > 4)
+            throw std::invalid_argument(
+                "Execution M1 device modules support correlation up to four.");
+        if (schedule != "chunk32" && schedule != "table"
+            && schedule != "tiled128x4-v1")
+            throw std::invalid_argument(
+                "Execution M1 device schedule must be 'chunk32', 'table', or "
+                "'tiled128x4-v1'.");
         if (persistent_blocks_per_compute_unit <= 0
             || persistent_blocks_per_compute_unit > 32)
             throw std::invalid_argument(
-                "Execution R0 persistent blocks per compute unit must be in [1, 32].");
+                "Execution M1 persistent blocks per compute unit must be in [1, 32].");
         constexpr std::string_view fingerprint_prefix = "sha256:";
-        if (!std::string_view(standard_r0_model_structure_fingerprint)
-                .starts_with(fingerprint_prefix)
-            || standard_r0_model_structure_fingerprint.size()
-                < fingerprint_prefix.size()+16)
+        if (!std::string_view(m1_model_structure_fingerprint)
+                .starts_with(fingerprint_prefix))
             throw std::invalid_argument(
-                "Execution R0 structure fingerprint is malformed.");
+                "Execution M1 structure fingerprint is malformed.");
         constexpr std::string_view precision_suffix =
             std::is_same_v<Precision,float> ? "f32" : "f64";
         std::string target;
@@ -1225,19 +1649,235 @@ void MACEKokkos<Precision>::load_r0_device_module(
             +(normalized.features.empty() ? std::string() : ":"+normalized.features);
         max_threads = device.maxThreadsPerBlock;
 #endif
-        const std::string artifact_id = "jit-r0-gen"
+        const int schedule_revision = schedule == "chunk32" ? 3
+            : schedule == "tiled128x4-v1" ? 4 : 2;
+        const std::string artifact_id = "jit-m1-gen"
             +std::to_string(symmetrix::execution::required_jit_generation_version)
             +"-"+std::string(precision_suffix)+"-"
-            +standard_r0_model_structure_fingerprint.substr(
-                fingerprint_prefix.size(), 16)+"-edge-batch1-"+target;
+            +m1_model_structure_fingerprint.substr(
+                fingerprint_prefix.size(), 16)+"-c"+std::to_string(num_channels)
+            +"-"+schedule+"-r"+std::to_string(schedule_revision)+"-"+target;
         constexpr std::uint32_t capabilities =
+            SYMMETRIX_JIT_OPERATOR_M1_FORWARD_V1
+            |SYMMETRIX_JIT_OPERATOR_M1_REVERSE_V1
+            |SYMMETRIX_JIT_OPERATOR_M1_SCALE_ADJOINT_V1;
+        const bool tiled_schedule = schedule == "tiled128x4-v1";
+        symmetrix::execution::OperatorModuleExpectation expectation{
+            SYMMETRIX_JIT_OPERATOR_KIND_M1_V1,
+            artifact_id,
+            m1_model_structure_fingerprint,
+            target,
+            std::is_same_v<Precision,float>
+                ? SYMMETRIX_JIT_OPERATOR_SCALAR_FLOAT32_V1
+                : SYMMETRIX_JIT_OPERATOR_SCALAR_FLOAT64_V1,
+            sizeof(Precision), capabilities,
+            single_layer_readout ? num_LM : num_lm, 1,
+            m1_correlation, m1_module_term_count, max_threads,
+            tiled_schedule ? 128 : 256,
+        };
+        expectation.schedule_revision=schedule_revision;
+        expectation.channel_tile=tiled_schedule ? 128 : 1;
+        expectation.forward_node_tile=1;
+        expectation.forward_component_tile=1;
+        expectation.reverse_node_tile=tiled_schedule ? 4 : 1;
+        expectation.reverse_component_tile=tiled_schedule
+            ? 1 : (single_layer_readout ? num_LM : num_lm);
+        expectation.logical_tiles_per_block=tiled_schedule ? 1 : 256;
+        auto loaded = symmetrix::execution::OperatorModule::load(
+            std::move(path), expectation);
+        factorized_execution_space.fence("Replace Execution M1 device module");
+        m1_device_module =
+            std::make_unique<symmetrix::execution::OperatorModule>(
+                std::move(loaded));
+        m1_device_module_schedule = std::move(schedule);
+        m1_device_persistent_blocks_per_compute_unit =
+            persistent_blocks_per_compute_unit;
+        selected_m1_implementation = M1Implementation::device_module;
+    }
+#else
+    (void)path;
+    (void)schedule;
+    (void)persistent_blocks_per_compute_unit;
+    throw std::invalid_argument(
+        "Execution M1 device modules require a CUDA- or HIP-enabled build.");
+#endif
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::m1_device_module_ready() const
+{
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    return m1_device_module != nullptr && static_cast<bool>(*m1_device_module);
+#else
+    return false;
+#endif
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::m1_device_module_path() const
+{
+    return m1_device_module_ready() ? m1_device_module->path() : std::string();
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::m1_device_module_artifact_id() const
+{
+    return m1_device_module_ready()
+        ? std::string(m1_device_module->artifact_id()) : std::string();
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::load_m1_host_plugin(std::string path)
+{
+    if constexpr (!symmetrix::execution::host_execution_space<
+            Kokkos::DefaultExecutionSpace>) {
+        throw std::invalid_argument(
+            "Execution M1 host plugins require a host Kokkos execution space.");
+    } else {
+        if (!m1_has_model_contract
+            || !m1_model_payload_verified
+            || generated_m1_module_weights.data() == nullptr)
+            throw std::invalid_argument(
+                "Execution M1 host plugins require a verified compact-v2 M1 contract.");
+        constexpr std::string_view fingerprint_prefix = "sha256:";
+        if (!std::string_view(m1_model_structure_fingerprint)
+                .starts_with(fingerprint_prefix))
+            throw std::invalid_argument(
+                "Execution M1 structure fingerprint is malformed.");
+        constexpr std::string_view suffix =
+            std::is_same_v<Precision,float> ? "f32" : "f64";
+        const std::string artifact_id = "jit-m1-host-gen"
+            +std::to_string(symmetrix::execution::required_jit_generation_version)
+            +"-"+std::string(suffix)+"-"
+            +m1_model_structure_fingerprint.substr(
+                fingerprint_prefix.size(), 16)
+            +"-c"+std::to_string(num_channels)+"-chunk32-r2";
+        const symmetrix::execution::M1HostPluginExpectation expectation{
+            artifact_id, m1_model_structure_fingerprint,
+            std::is_same_v<Precision,float>
+                ? SYMMETRIX_JIT_M1_HOST_SCALAR_FLOAT32_V1
+                : SYMMETRIX_JIT_M1_HOST_SCALAR_FLOAT64_V1,
+            sizeof(Precision), num_channels,
+            single_layer_readout ? num_LM : num_lm, 1,
+            m1_correlation, m1_module_term_count,
+        };
+        auto loaded = symmetrix::execution::M0HostPlugin::load_m1(
+            std::move(path), expectation);
+        factorized_execution_space.fence("Replace Execution M1 host plugin");
+        m1_host_plugin =
+            std::make_unique<symmetrix::execution::M0HostPlugin>(
+                std::move(loaded));
+        selected_m1_implementation = M1Implementation::host_plugin;
+    }
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::m1_host_plugin_ready() const
+{
+    return symmetrix::execution::host_execution_space<
+            Kokkos::DefaultExecutionSpace>
+        && m1_host_plugin != nullptr && static_cast<bool>(*m1_host_plugin);
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::m1_host_plugin_path() const
+{
+    return m1_host_plugin_ready() ? m1_host_plugin->path() : std::string();
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::m1_host_plugin_artifact_id() const
+{
+    return m1_host_plugin_ready()
+        ? std::string(m1_host_plugin->descriptor().artifact_id) : std::string();
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::load_r0_device_module(
+    std::string path, const int persistent_blocks_per_compute_unit,
+    const bool apply_edge_weights, std::string schedule)
+{
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    if constexpr (!device_execution_space<Kokkos::DefaultExecutionSpace>) {
+        throw std::invalid_argument(
+            "Execution R0 device modules require a device Kokkos execution space.");
+    } else {
+        constexpr int r0_device_schedule_revision = 7;
+        if (!standard_r0_has_model_contract
+            || !r0_model_payload_verified)
+            throw std::invalid_argument(
+                "Execution R0 device modules require a verified scalar-source R0 contract.");
+        if (persistent_blocks_per_compute_unit <= 0
+            || persistent_blocks_per_compute_unit > 32)
+            throw std::invalid_argument(
+                "Execution R0 persistent blocks per compute unit must be in [1, 32].");
+        if (schedule != "receiver-edge16" && schedule != "receiver-edge32")
+            throw std::invalid_argument(
+                "Execution R0 device schedule must be receiver-edge16 or "
+                "receiver-edge32.");
+        constexpr std::string_view fingerprint_prefix = "sha256:";
+        if (!std::string_view(standard_r0_model_structure_fingerprint)
+                .starts_with(fingerprint_prefix)
+            || standard_r0_model_structure_fingerprint.size()
+                < fingerprint_prefix.size()+16)
+            throw std::invalid_argument(
+                "Execution R0 structure fingerprint is malformed.");
+        std::string target;
+        int max_threads = 0;
+#ifdef KOKKOS_ENABLE_CUDA
+        symmetrix::execution::CudaDeviceGuard device_guard(
+            factorized_execution_space.cuda_device());
+        const auto& device = factorized_execution_space.cuda_device_prop();
+        target = "sm_"+std::to_string(10*device.major+device.minor);
+        max_threads = device.maxThreadsPerBlock;
+#else
+        symmetrix::execution::HipDeviceGuard device_guard(
+            factorized_execution_space.hip_device());
+        const auto& device = factorized_execution_space.hip_device_prop();
+        const auto normalized = normalize_hip_agent_target(device.gcnArchName);
+        target = normalized.base_isa
+            +(normalized.features.empty() ? std::string() : ":"+normalized.features);
+        max_threads = device.maxThreadsPerBlock;
+#endif
+        const auto schedule_expectation = expected_r0_device_schedule<Precision>(
+            target, schedule, num_channels, l_max);
+        const int expected_r0_persistent_blocks_per_compute_unit =
+            schedule_expectation.persistent_blocks_per_compute_unit;
+        if (persistent_blocks_per_compute_unit
+                != expected_r0_persistent_blocks_per_compute_unit)
+            throw std::invalid_argument(
+                "Execution R0 persistent-block profile does not match the "
+                "generated backend schedule.");
+        const std::string artifact_id = generated_r0_artifact_id(
+            standard_r0_model_contract_fingerprint,
+            standard_r0_model_structure_fingerprint,
+            std::is_same_v<Precision,float> ? "float32" : "float64",
+#ifdef KOKKOS_ENABLE_CUDA
+            "cuda",
+#else
+            "hip",
+#endif
+            target, num_channels, l_max,
+            apply_edge_weights ? "weighted" : "unity", schedule,
+            r0_device_schedule_revision);
+#ifdef KOKKOS_ENABLE_CUDA
+        const bool prepared_r0_admitted = direct_foundation_enabled
+            && !direct_foundation_pipeline_enabled
+            && std::is_same_v<Precision,float>
+            && num_channels == 128 && l_max == 3 && !apply_edge_weights;
+#else
+        const bool prepared_r0_admitted = false;
+#endif
+        const std::uint32_t capabilities =
             SYMMETRIX_JIT_OPERATOR_R0_DENSITY_PREPARE_V1
             |SYMMETRIX_JIT_OPERATOR_R0_FORWARD_V1
             |SYMMETRIX_JIT_OPERATOR_R0_REVERSE_PREPARE_V1
             |SYMMETRIX_JIT_OPERATOR_R0_COORDINATE_REVERSE_V1
             |SYMMETRIX_JIT_OPERATOR_R0_COMPACT_GEOMETRY_V1
             |SYMMETRIX_JIT_OPERATOR_R0_PRECOMPUTED_SCALE_V1
-            |SYMMETRIX_JIT_OPERATOR_R0_RECEIVER_BATCH_V1;
+            |SYMMETRIX_JIT_OPERATOR_R0_RECEIVER_BATCH_V1
+            |(prepared_r0_admitted
+                ? SYMMETRIX_JIT_OPERATOR_R0_PREPARED_CSR_V2 : 0u);
         const symmetrix::execution::OperatorModuleExpectation expectation{
             SYMMETRIX_JIT_OPERATOR_KIND_R0_V1,
             artifact_id,
@@ -1253,6 +1893,44 @@ void MACEKokkos<Precision>::load_r0_device_module(
             1,
             num_lm,
             max_threads,
+            256,
+            r0_device_schedule_revision,
+            expected_r0_persistent_blocks_per_compute_unit,
+            num_channels,
+            l_max,
+            1,
+            8,
+            schedule_expectation.density_threads_per_block,
+            schedule_expectation.density_persistent,
+            schedule_expectation.forward_extent_multiplier,
+            schedule_expectation.forward_owners_per_block,
+            schedule_expectation.forward_threads_per_block,
+            schedule_expectation.forward_persistent,
+            1,
+            1,
+            schedule_expectation.reverse_prepare_threads_per_block,
+            schedule_expectation.reverse_prepare_persistent,
+            1,
+            schedule_expectation.coordinate_reverse_owners_per_block,
+            schedule_expectation.coordinate_reverse_threads_per_block,
+            schedule_expectation.coordinate_reverse_persistent,
+            {
+                artifact_id,
+                standard_r0_model_structure_fingerprint,
+                target,
+                schedule,
+                std::is_same_v<Precision,float>
+                    ? SYMMETRIX_JIT_OPERATOR_SCALAR_FLOAT32_V1
+                    : SYMMETRIX_JIT_OPERATOR_SCALAR_FLOAT64_V1,
+                sizeof(Precision),
+                symmetrix::execution::r0_required_capabilities,
+                num_channels,
+                l_max,
+                num_lm,
+                apply_edge_weights ? 1 : 0,
+                r0_device_schedule_revision,
+                symmetrix::execution::r0_compatibility_version,
+            },
         };
         auto loaded = symmetrix::execution::OperatorModule::load(
             std::move(path), expectation);
@@ -1262,11 +1940,15 @@ void MACEKokkos<Precision>::load_r0_device_module(
                 std::move(loaded));
         r0_device_persistent_blocks_per_compute_unit =
             persistent_blocks_per_compute_unit;
+        r0_device_module_schedule = std::move(schedule);
+        selected_r0_artifact_origin.clear();
         selected_r0_implementation = R0Implementation::device_module;
     }
 #else
     (void)path;
     (void)persistent_blocks_per_compute_unit;
+    (void)apply_edge_weights;
+    (void)schedule;
     throw std::invalid_argument(
         "Execution R0 device modules require a CUDA- or HIP-enabled build.");
 #endif
@@ -1296,9 +1978,82 @@ std::string MACEKokkos<Precision>::r0_device_module_artifact_id() const
 }
 
 template <typename Precision>
+void MACEKokkos<Precision>::load_r0_host_plugin(
+    std::string path, const bool apply_edge_weights, std::string target)
+{
+    if constexpr (!symmetrix::execution::host_execution_space<
+            Kokkos::DefaultExecutionSpace>) {
+        throw std::invalid_argument(
+            "Execution R0 host plugins require a host Kokkos execution space.");
+    } else {
+        if (!standard_r0_has_model_contract
+            || !r0_model_payload_verified)
+            throw std::invalid_argument(
+                "Execution R0 host plugins require a verified scalar-source R0 contract.");
+        if (target.empty())
+            throw std::invalid_argument(
+                "Execution R0 host plugin target must not be empty.");
+        constexpr std::string_view fingerprint_prefix = "sha256:";
+        if (!std::string_view(standard_r0_model_structure_fingerprint)
+                .starts_with(fingerprint_prefix)
+            || standard_r0_model_structure_fingerprint.size()
+                < fingerprint_prefix.size()+16)
+            throw std::invalid_argument(
+                "Execution R0 structure fingerprint is malformed.");
+        const std::string artifact_id = generated_r0_artifact_id(
+            standard_r0_model_contract_fingerprint,
+            standard_r0_model_structure_fingerprint,
+            std::is_same_v<Precision,float> ? "float32" : "float64",
+            "host", target, num_channels, l_max,
+            apply_edge_weights ? "weighted" : "unity", "host-owner", 4);
+        const symmetrix::execution::R0HostPluginExpectation expectation{
+            artifact_id,
+            standard_r0_model_structure_fingerprint,
+            target,
+            "host-owner",
+            std::is_same_v<Precision,float>
+                ? SYMMETRIX_JIT_R0_HOST_SCALAR_FLOAT32_V1
+                : SYMMETRIX_JIT_R0_HOST_SCALAR_FLOAT64_V1,
+            sizeof(Precision), symmetrix::execution::r0_required_capabilities,
+            num_channels, l_max, num_lm, apply_edge_weights ? 1 : 0, 4,
+            symmetrix::execution::r0_compatibility_version,
+        };
+        auto loaded = symmetrix::execution::R0HostPlugin::load(
+            std::move(path), expectation);
+        factorized_execution_space.fence("Replace Execution R0 host plugin");
+        r0_host_plugin =
+            std::make_unique<symmetrix::execution::R0HostPlugin>(
+                std::move(loaded));
+        selected_r0_artifact_origin.clear();
+        selected_r0_implementation = R0Implementation::host_plugin;
+    }
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::r0_host_plugin_ready() const
+{
+    return symmetrix::execution::host_execution_space<
+            Kokkos::DefaultExecutionSpace>
+        && r0_host_plugin != nullptr && static_cast<bool>(*r0_host_plugin);
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::r0_host_plugin_path() const
+{
+    return r0_host_plugin_ready() ? r0_host_plugin->path() : std::string();
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::r0_host_plugin_artifact_id() const
+{
+    return r0_host_plugin_ready()
+        ? std::string(r0_host_plugin->descriptor().artifact_id) : std::string();
+}
+
+template <typename Precision>
 void MACEKokkos<Precision>::load_jit_host_plugin(std::string path)
 {
-    if (!uses_compact_radial || !factorized_has_model_contract
+    if (!factorized_has_model_contract
         || !factorized_model_payload_verified)
         throw std::invalid_argument(
             "Execution host plugins require a validated compact-v2 R1 contract.");
@@ -1369,7 +2124,11 @@ void MACEKokkos<Precision>::load_metal_r1_module(
     const int source_harmonics,
     const int output_components)
 {
+    validate_model_artifact_load("_load_metal_r1_module");
 #ifdef SYMMETRIX_ENABLE_METAL
+    if (alchemical_weights_active())
+        throw std::invalid_argument(
+            "Metal execution does not support alchemical coefficients.");
     if constexpr (!std::is_same_v<Precision, float>) {
         throw std::invalid_argument(
             "Metal R1 execution supports FP32 evaluators only.");
@@ -1449,13 +2208,17 @@ void MACEKokkos<Precision>::clear_metal_r1_module()
 template <typename Precision>
 bool MACEKokkos<Precision>::metal_r1_module_ready() const
 {
-    return static_cast<bool>(metal_r1_module);
+    return metal_module_ready_for_testing || static_cast<bool>(metal_r1_module);
 }
 
 template <typename Precision>
 void MACEKokkos<Precision>::load_metal_r0_module()
 {
+    validate_model_artifact_load("_load_metal_r0_module");
 #ifdef SYMMETRIX_ENABLE_METAL
+    if (alchemical_weights_active())
+        throw std::invalid_argument(
+            "Metal execution does not support alchemical coefficients.");
     if constexpr (!std::is_same_v<Precision, float>)
         throw std::invalid_argument(
             "Metal R0 execution supports FP32 evaluators only.");
@@ -1474,7 +2237,7 @@ void MACEKokkos<Precision>::load_metal_r0_module()
 template <typename Precision>
 bool MACEKokkos<Precision>::metal_r0_module_ready() const
 {
-    return static_cast<bool>(metal_r0_module);
+    return metal_module_ready_for_testing || static_cast<bool>(metal_r0_module);
 }
 
 template <typename Precision>
@@ -1485,7 +2248,11 @@ void MACEKokkos<Precision>::load_metal_m0_module(
     const int output_components,
     const int term_count)
 {
+    validate_model_artifact_load("_load_metal_m0_module");
 #ifdef SYMMETRIX_ENABLE_METAL
+    if (alchemical_weights_active())
+        throw std::invalid_argument(
+            "Metal execution does not support alchemical coefficients.");
     if constexpr (!std::is_same_v<Precision, float>) {
         throw std::invalid_argument(
             "Metal M0 execution supports FP32 evaluators only.");
@@ -1514,7 +2281,7 @@ void MACEKokkos<Precision>::load_metal_m0_module(
 template <typename Precision>
 bool MACEKokkos<Precision>::metal_m0_module_ready() const
 {
-    return static_cast<bool>(metal_m0_module);
+    return metal_module_ready_for_testing || static_cast<bool>(metal_m0_module);
 }
 
 template <typename Precision>
@@ -1525,7 +2292,11 @@ void MACEKokkos<Precision>::load_metal_m1_module(
     const int output_components,
     const int term_count)
 {
+    validate_model_artifact_load("_load_metal_m1_module");
 #ifdef SYMMETRIX_ENABLE_METAL
+    if (alchemical_weights_active())
+        throw std::invalid_argument(
+            "Metal execution does not support alchemical coefficients.");
     if constexpr (!std::is_same_v<Precision, float>) {
         throw std::invalid_argument(
             "Metal M1 execution supports FP32 evaluators only.");
@@ -1555,7 +2326,13 @@ void MACEKokkos<Precision>::load_metal_m1_module(
 template <typename Precision>
 bool MACEKokkos<Precision>::metal_m1_module_ready() const
 {
-    return static_cast<bool>(metal_m1_module);
+    return metal_module_ready_for_testing || static_cast<bool>(metal_m1_module);
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::set_metal_module_ready_for_testing()
+{
+    metal_module_ready_for_testing = true;
 }
 
 template <typename Precision>
@@ -1683,7 +2460,7 @@ std::string MACEKokkos<Precision>::jit_host_plugin_artifact_id() const
 template <typename Precision>
 bool MACEKokkos<Precision>::use_factorized_async_inference() const
 {
-    return mace_uses_prepared_execution(streamed_edges)
+    return uses_prepared_execution(streamed_edges)
         && !factorized_observer_enabled
         && !execution_parameter_gradients_enabled;
 }
@@ -1691,8 +2468,7 @@ bool MACEKokkos<Precision>::use_factorized_async_inference() const
 template <typename Precision>
 bool MACEKokkos<Precision>::use_gpu_field_h1_reverse() const
 {
-    return (streamed_edges == MACEStreamedEdgesMode::generic
-            || mace_uses_prepared_execution(streamed_edges))
+    return uses_prepared_execution(streamed_edges)
         && !factorized_observer_enabled
         && !execution_parameter_gradients_enabled;
 }
@@ -1708,7 +2484,7 @@ void MACEKokkos<Precision>::complete_device_stage(const char* label)
     if (use_factorized_async_inference() && !force_execution_stage_fences)
         return;
     Kokkos::fence(label);
-    if (mace_uses_prepared_execution(streamed_edges))
+    if (uses_prepared_execution(streamed_edges))
         factorized_stage_fence_count += 1;
 }
 
@@ -1717,57 +2493,43 @@ void MACEKokkos<Precision>::set_factorized_source_strategy(std::string strategy)
 {
     if (strategy == "serial_reference")
         factorized_source_strategy = FactorizedSourceStrategy::serial_reference;
-    else if (strategy == "team_cached")
-        factorized_source_strategy = FactorizedSourceStrategy::team_cached;
-    else if (strategy == "tiled_coupling")
-        factorized_source_strategy = FactorizedSourceStrategy::tiled_coupling;
     else if (strategy == "jit_plugin")
         factorized_source_strategy = FactorizedSourceStrategy::jit_plugin;
     else
         throw std::invalid_argument(
-            "Execution R1 source strategy must be 'serial_reference', 'team_cached', "
-            "'tiled_coupling', or 'jit_plugin'.");
-    if (factorized_source_strategy != FactorizedSourceStrategy::tiled_coupling)
-        release_factorized_coupling_workspace();
+            "Execution R1 source strategy must be 'serial_reference' or "
+            "'jit_plugin'.");
+    release_factorized_coupling_workspace();
     plan_factorized_reverse_cache();
     if (use_factorized_direct_inference())
         release_factorized_stateful_workspace();
 }
 
 template <typename Precision>
-void MACEKokkos<Precision>::set_factorized_direct_forward_executor(
-    std::string executor)
+void MACEKokkos<Precision>::set_direct_artifact_diagnostic(
+    std::string code, std::string description)
 {
-    if (executor == "automatic")
-        factorized_direct_forward_executor =
-            FactorizedDirectForwardExecutor::automatic;
-    else if (executor == "runtime")
-        factorized_direct_forward_executor =
-            FactorizedDirectForwardExecutor::runtime;
-    else if (executor == "jit_all")
-        factorized_direct_forward_executor =
-            FactorizedDirectForwardExecutor::jit_all;
-    else
-        throw std::invalid_argument(
-            "Execution R1 direct forward executor must be 'automatic', 'runtime', "
-            "or 'jit_all'.");
+    direct_artifact_diagnostic_code = std::move(code);
+    direct_artifact_diagnostic_description = std::move(description);
 }
 
 template <typename Precision>
-void MACEKokkos<Precision>::set_factorized_direct_reverse_executor(
-    std::string executor)
+std::string MACEKokkos<Precision>::direct_artifact_requirement_message() const
 {
-    if (executor == "automatic")
-        factorized_direct_reverse_executor =
-            FactorizedDirectReverseExecutor::automatic;
-    else if (executor == "runtime")
-        factorized_direct_reverse_executor = FactorizedDirectReverseExecutor::runtime;
-    else if (executor == "jit")
-        factorized_direct_reverse_executor = FactorizedDirectReverseExecutor::jit;
-    else
-        throw std::invalid_argument(
-            "Execution R1 direct reverse executor must be 'automatic', 'runtime', "
-            "or 'jit'.");
+    std::string message =
+        "streamed_edges='direct' requires a qualified R1 execution artifact "
+        "before graph preparation; direct execution does not fall back to "
+        "another algorithm.";
+    message += direct_artifact_diagnostic_code.empty()
+        ? "\nDirect R1 artifact diagnostic: no qualified R1 artifact is loaded."
+        : "\nDirect R1 artifact diagnostic ("+direct_artifact_diagnostic_code
+            +"): "+direct_artifact_diagnostic_description;
+    message +=
+        "\nDirect R1 artifact causes: (a) the R1 artifact cache is empty while a "
+        "working compiler is available; (b) no compiler is available for this "
+        "backend; (c) the requested prebuilt R1 artifact is missing; (d) a "
+        "cached R1 artifact was rejected as stale.";
+    return message;
 }
 
 template <typename Precision>
@@ -1787,6 +2549,37 @@ void MACEKokkos<Precision>::set_standard_r0_executor(std::string executor)
         throw std::invalid_argument(
             "Execution R0 executor must be 'automatic', 'v1', 'v2_receiver', "
             "'v2_edge16', or 'v2_edge32'.");
+    standard_r0_segmented_forward_active = false;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::set_direct_foundation(const bool enabled)
+{
+    if (enabled == direct_foundation_enabled) {
+        // Keep the BLAS context synchronized even when the requested policy
+        // equals the native default and the policy setter is otherwise a no-op.
+        if (factorized_blas_context != nullptr)
+            factorized_blas_context->direct_foundation_enabled = enabled;
+        return;
+    }
+    if (!enabled && direct_foundation_pipeline_enabled)
+        throw std::invalid_argument(
+            "direct_foundation cannot be disabled while "
+            "direct_foundation_pipeline is enabled.");
+    const bool policy_is_fixed = factorized_prepared_graph_generation != 0
+        || factorized_schedule_build_count != 0
+        || jit_host_plugin_ready()
+        || jit_device_plugin_ready()
+        || m0_device_module_ready()
+        || m0_host_plugin_ready()
+        || r0_device_module_ready();
+    if (policy_is_fixed)
+        throw std::logic_error(
+            "direct_foundation cannot change after artifact loading or "
+            "prepared graph construction.");
+    direct_foundation_enabled = enabled;
+    if (factorized_blas_context != nullptr)
+        factorized_blas_context->direct_foundation_enabled = enabled;
 }
 
 template <typename Precision>
@@ -1803,13 +2596,11 @@ void MACEKokkos<Precision>::set_standard_m0_executor(std::string executor)
         throw std::invalid_argument(
             "Execution M0 executor must be 'automatic', 'runtime', or 'standard'.");
 
-    const bool supported_mode = streamed_edges == MACEStreamedEdgesMode::generic
-        || mace_uses_prepared_execution(streamed_edges);
+    const bool supported_mode = uses_prepared_execution(streamed_edges);
     if (requested == StandardM0Executor::standard) {
         if (!supported_mode)
             throw std::invalid_argument(
-                "Standard M0 requires streamed_edges='generic', 'direct', or "
-                "'direct'.");
+                "Standard M0 requires streamed_edges='direct'.");
         if (!standard_m0_module_ready)
             throw std::invalid_argument(
                 "Standard M0 is unavailable: "+standard_m0_module_fallback_reason);
@@ -1833,7 +2624,7 @@ template <typename Precision>
 void MACEKokkos<Precision>::ensure_m0_polynomial_workspace()
 {
     using workspace_type =
-        Kokkos::View<Kokkos::View<Precision***,Kokkos::LayoutRight>*,Kokkos::SharedSpace>;
+        Kokkos::View<Kokkos::View<Precision***,Kokkos::LayoutRight>*,Kokkos::HostSpace>;
     if (M0_poly_values.extent(0) != static_cast<std::size_t>(num_LM))
         M0_poly_values = workspace_type(
             Kokkos::view_alloc("M0_poly_values",Kokkos::SequentialHostInit),
@@ -1852,6 +2643,8 @@ void MACEKokkos<Precision>::release_m0_polynomial_workspace()
     Kokkos::fence("Release M0 polynomial workspace");
     M0_poly_values = decltype(M0_poly_values)();
     M0_poly_adjoints = decltype(M0_poly_adjoints)();
+    M0_poly_values_device = decltype(M0_poly_values_device)();
+    M0_poly_adjoints_device = decltype(M0_poly_adjoints_device)();
 }
 
 template <typename Precision>
@@ -1944,10 +2737,9 @@ void MACEKokkos<Precision>::set_m1_recompute_scratch_limit_for_testing(
 }
 
 template <typename Precision>
-bool MACEKokkos<Precision>::use_mh0_adjoint_reuse() const
+bool MACEKokkos<Precision>::mh0_adjoint_reuse_admitted() const
 {
-    return mh0_state_policy == MH0StatePolicy::reuse_adjoints
-        && mace_admits_low_memory(streamed_edges)
+    return admits_low_memory(streamed_edges)
         && m1_polynomial_policy == M1PolynomialPolicy::recompute
         && (single_layer_readout
             || factorized_source_strategy == FactorizedSourceStrategy::jit_plugin)
@@ -1958,9 +2750,55 @@ bool MACEKokkos<Precision>::use_mh0_adjoint_reuse() const
 }
 
 template <typename Precision>
+bool MACEKokkos<Precision>::use_mh0_adjoint_reuse() const
+{
+    // The staged foundation route defaults to adjoint reuse whenever
+    // admission holds: an unpinned full-retention request there means "no
+    // decision". A pinned request is honored as written on every route, so
+    // the whole-module surface is unchanged.
+    //
+    // Staged MACELES is the exception. Its charge readout is not
+    // reuse-safe: under the staged sequence the adjoint slabs it consumes
+    // were overwritten, so the LES term (charges, energy, force, stress)
+    // falls to numerical zero. Whole-module MACELES is unaffected because
+    // direct_foundation_pipeline_enabled is false there.
+    if (direct_foundation_pipeline_enabled && has_les_section)
+        return false;
+    // A ghost-feature graph keeps no adjoint alias. The unpinned default
+    // resolves to full retention there; a pinned reuse request is refused
+    // when the graph is prepared and when it is pinned afterwards.
+    if (direct_foundation_pipeline_enabled && !mh0_state_policy_pinned
+        && foundation_pipeline_ghost_feature_graph())
+        return false;
+    return mh0_adjoint_reuse_admitted()
+        && (mh0_state_policy == MH0StatePolicy::reuse_adjoints
+            || (direct_foundation_pipeline_enabled && !mh0_state_policy_pinned));
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::use_foundation_adjoint_reuse() const
+{
+    return direct_foundation_pipeline_enabled && use_mh0_adjoint_reuse();
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::foundation_pipeline_ghost_feature_graph() const
+{
+    // A ghost feature is a local feature without an owned row of its own. A
+    // single-layer route keeps every staged slab receiver-owned and leaves the
+    // ghost features beyond the prepared nodes; a two-layer distributed route
+    // expands them to receiver rows, so the owned count records the split.
+    const int prepared_nodes = static_cast<int>(
+        execution_prepared_node_types.extent(0));
+    return direct_foundation_pipeline_enabled
+        && (execution_prepared_owned_receivers < prepared_nodes
+            || execution_prepared_num_feature_nodes > prepared_nodes);
+}
+
+template <typename Precision>
 bool MACEKokkos<Precision>::use_h1_m0_adjoint_ping_pong() const
 {
-    if constexpr (!symmetrix::standard_r0::host_execution_space<
+    if constexpr (!symmetrix::execution::host_execution_space<
             Kokkos::DefaultExecutionSpace>) {
         if (!single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
             return false;
@@ -1971,6 +2809,60 @@ bool MACEKokkos<Precision>::use_h1_m0_adjoint_ping_pong() const
 template <typename Precision>
 void MACEKokkos<Precision>::prepare_mh0_state_policy_views()
 {
+    if (direct_foundation_pipeline_enabled && foundation_pipeline_ready()) {
+        // The candidate owns angular-slab feature buffers. Any node-major
+        // feature state left by a pre-pipeline evaluation of this instance
+        // must not survive under the pipeline: C never runs the legacy stage
+        // path, so these views would be a full duplicate feature graph.
+        // Shared edge geometry (Y harmonics and gradients), prepared
+        // schedules, model tables and results are retained.
+        const bool feature_state_live =
+            R0.data() != nullptr || R0_deriv.data() != nullptr
+            || R1.data() != nullptr || R1_deriv.data() != nullptr
+            || A0.data() != nullptr || A0_adj.data() != nullptr
+            || M0.data() != nullptr || M0_adj.data() != nullptr
+            || H1.data() != nullptr || H1_adj.data() != nullptr
+            || H1_pre_linear_up.data() != nullptr
+            || Phi1r.data() != nullptr || dPhi1r.data() != nullptr
+            || Phi1.data() != nullptr || dPhi1.data() != nullptr
+            || A1.data() != nullptr || A1_adj.data() != nullptr
+            || A1_inverse_scale.data() != nullptr
+            || M1.data() != nullptr || M1_adj.data() != nullptr
+            || H2.data() != nullptr || H2_adj.data() != nullptr
+            || standard_r0_density_state.data() != nullptr;
+        if (feature_state_live) {
+            factorized_execution_space.fence(
+                "Release legacy node-major features for foundation pipeline");
+            R0 = decltype(R0)();
+            R0_deriv = decltype(R0_deriv)();
+            R1 = decltype(R1)();
+            R1_deriv = decltype(R1_deriv)();
+            A0 = decltype(A0)();
+            A0_adj = decltype(A0_adj)();
+            M0 = decltype(M0)();
+            M0_adj = decltype(M0_adj)();
+            H1 = decltype(H1)();
+            H1_adj = decltype(H1_adj)();
+            H1_pre_linear_up = decltype(H1_pre_linear_up)();
+            Phi1r = decltype(Phi1r)();
+            dPhi1r = decltype(dPhi1r)();
+            Phi1 = decltype(Phi1)();
+            dPhi1 = decltype(dPhi1)();
+            A1 = decltype(A1)();
+            A1_adj = decltype(A1_adj)();
+            A1_inverse_scale = decltype(A1_inverse_scale)();
+            M1 = decltype(M1)();
+            M1_adj = decltype(M1_adj)();
+            H2 = decltype(H2)();
+            H2_adj = decltype(H2_adj)();
+            standard_r0_density_state =
+                decltype(standard_r0_density_state)();
+            release_m0_polynomial_workspace();
+            release_m1_polynomial_workspace();
+        }
+        prepare_foundation_state_policy_views();
+        return;
+    }
     const bool reuse = use_mh0_adjoint_reuse();
     const bool ping_pong = use_h1_m0_adjoint_ping_pong();
     const auto prepare = [reuse] (auto& adjoint, const auto& forward) {
@@ -1980,10 +2872,28 @@ void MACEKokkos<Precision>::prepare_mh0_state_policy_views()
             adjoint = std::decay_t<decltype(adjoint)>();
     };
     prepare(M1_adj, M1);
-    prepare(A1_adj, A1);
     prepare(M0_adj, M0);
-    prepare(A0_adj, A0);
     prepare(H2_adj, H2);
+    const auto prepare_input_adjoint = [reuse] (
+            auto& adjoint, const auto& forward, const bool generated) {
+        const bool aliases = adjoint.data() != nullptr
+            && adjoint.data() == forward.data();
+        // Generated product reverse reads the primal input while writing its
+        // adjoint, so retain an existing disjoint allocation across repeated
+        // evaluations.  A policy/implementation transition from the built-in
+        // destructive alias must still detach before the generated launch.
+        if ((!reuse && aliases) || (reuse && generated && aliases)
+            || (reuse && !generated && !aliases))
+            adjoint = std::decay_t<decltype(adjoint)>();
+    };
+    prepare_input_adjoint(
+        A1_adj, A1,
+        selected_m1_implementation == M1Implementation::device_module
+            || selected_m1_implementation == M1Implementation::host_plugin);
+    prepare_input_adjoint(
+        A0_adj, A0,
+        selected_m0_implementation == M0Implementation::device_module
+            || selected_m0_implementation == M0Implementation::host_plugin);
     const bool h1_adjoint_aliases_m0 = H1_adj.data() != nullptr
         && H1_adj.data() == M0.data();
     const bool m0_adjoint_aliases_h1 = M0_adj.data() != nullptr
@@ -2016,7 +2926,22 @@ void MACEKokkos<Precision>::set_mh0_state_policy(std::string policy)
             "MH-0 state policy must be 'full-retention-v1' or "
             "'reuse-adjoints-v1'.");
     if (policy == "reuse-adjoints-v1") {
-        if (!mace_admits_low_memory(streamed_edges))
+        // The observer and parameter gradients pin full retention; name that
+        // policy first so the refusal is the same whatever else is unready.
+        if (factorized_observer_enabled)
+            throw std::invalid_argument(
+                "MH-0 adjoint reuse does not support execution observers; "
+                "the observer pins full-retention-v1.");
+        if (execution_parameter_gradients_enabled)
+            throw std::invalid_argument(
+                "MH-0 adjoint reuse does not support parameter gradients.");
+        // The pin is staged before this body runs, so a pin that follows the
+        // prepare is refused here and one that precedes it at graph admission.
+        if (mh0_state_policy_pinned
+            && foundation_pipeline_ghost_feature_graph())
+            throw std::invalid_argument(
+                foundation_ghost_feature_adjoint_reuse_message());
+        if (!admits_low_memory(streamed_edges))
             throw std::invalid_argument(
                 "MH-0 adjoint reuse requires direct execution.");
         if (m1_polynomial_policy != M1PolynomialPolicy::recompute)
@@ -2030,18 +2955,40 @@ void MACEKokkos<Precision>::set_mh0_state_policy(std::string policy)
         if (!m0_supports_low_memory())
             throw std::invalid_argument(
                 "MH-0 adjoint reuse requires a state-free M0 implementation.");
-        if (factorized_observer_enabled || execution_parameter_gradients_enabled)
-            throw std::invalid_argument(
-                "MH-0 adjoint reuse does not support observers or parameter "
-                "gradients.");
         validate_m1_recompute_scratch(
             m1_recompute_tile_channels, true);
     }
+    // The staged route reuses by default, so the access gate must fire for
+    // the effective policy after this call, not only for an explicit reuse
+    // request. Everything below mutates state, so a refusal leaves the
+    // request, the pin, the module, and the generation intact.
+    const bool effective_reuse = policy == "reuse-adjoints-v1"
+        || (direct_foundation_pipeline_enabled && !mh0_state_policy_pinned
+            && mh0_adjoint_reuse_admitted());
+    if (direct_foundation_pipeline_enabled && foundation_pipeline_ready()
+        && effective_reuse)
+        validate_foundation_reuse_access();
     Kokkos::fence("Change MH-0 state policy");
     mh0_state_policy_request = std::move(policy);
     mh0_state_policy = mh0_state_policy_request == "reuse-adjoints-v1"
         ? MH0StatePolicy::reuse_adjoints : MH0StatePolicy::full_retention;
     prepare_mh0_state_policy_views();
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::set_mh0_state_policy(std::string policy, bool pin)
+{
+    // Stage the pin before validation so the effective-policy gate above
+    // sees the post-call state, and restore it on refusal so a failed
+    // request leaves the pin untouched.
+    const bool previous_pin = mh0_state_policy_pinned;
+    mh0_state_policy_pinned = pin;
+    try {
+        set_mh0_state_policy(policy);
+    } catch (...) {
+        mh0_state_policy_pinned = previous_pin;
+        throw;
+    }
 }
 
 template <typename Precision>
@@ -2060,10 +3007,18 @@ std::string MACEKokkos<Precision>::mh0_state_policy_request_name() const
 template <typename Precision>
 std::string MACEKokkos<Precision>::mh0_state_policy_fallback_reason_name() const
 {
-    if (mh0_state_policy != MH0StatePolicy::reuse_adjoints
-        || use_mh0_adjoint_reuse())
+    // Reuse is wanted either by an explicit request or by the staged
+    // default; an unadmitted wanted state names its first failing
+    // admission condition. A pinned retention request is an honored
+    // opt-out and reports no reason.
+    const bool reuse_wanted = mh0_state_policy == MH0StatePolicy::reuse_adjoints
+        || (direct_foundation_pipeline_enabled && !mh0_state_policy_pinned);
+    if (!reuse_wanted || use_mh0_adjoint_reuse())
         return {};
-    if (!mace_uses_prepared_execution(streamed_edges))
+    if (direct_foundation_pipeline_enabled
+        && foundation_pipeline_ghost_feature_graph())
+        return "the prepared graph has ghost feature nodes";
+    if (!uses_prepared_execution(streamed_edges))
         return "prepared execution is not active";
     if (m1_polynomial_policy != M1PolynomialPolicy::recompute)
         return "M1 polynomial recomputation is not active";
@@ -2077,6 +3032,8 @@ std::string MACEKokkos<Precision>::mh0_state_policy_fallback_reason_name() const
         return "the factorized observer is active";
     if (execution_parameter_gradients_enabled)
         return "parameter gradients are active";
+    if (direct_foundation_pipeline_enabled && has_les_section)
+        return "the staged MACELES charge readout is not reuse-safe";
     return "MH-0 adjoint reuse is unavailable";
 }
 
@@ -2171,6 +3128,7 @@ template <typename Precision>
 void MACEKokkos<Precision>::ensure_mh0_a0_forward_capacity(
     const int num_nodes)
 {
+    reject_legacy_node_major_allocation();
     const int capacity = (single_layer_tiled_plan_active
             || dual_layer_tiled_plan_active)
         ? num_nodes : std::max(num_nodes, execution_planned_receivers);
@@ -2194,6 +3152,7 @@ template <typename Precision>
 void MACEKokkos<Precision>::ensure_mh0_m0_forward_capacity(
     const int num_nodes)
 {
+    reject_legacy_node_major_allocation();
     const int capacity = (single_layer_tiled_plan_active
             || dual_layer_tiled_plan_active)
         ? num_nodes : std::max(num_nodes, execution_planned_receivers);
@@ -2226,6 +3185,7 @@ void MACEKokkos<Precision>::ensure_mh0_m0_forward_capacity(
 template <typename Precision>
 void MACEKokkos<Precision>::ensure_mh0_m0_adjoint_capacity()
 {
+    reject_legacy_node_major_allocation();
     if (use_h1_m0_adjoint_ping_pong()
         && H1_adj.data() != nullptr && H1_adj.data() == M0.data()) {
         // H1 is dead when its reverse begins, so it can hold the M0 adjoint.
@@ -2233,9 +3193,13 @@ void MACEKokkos<Precision>::ensure_mh0_m0_adjoint_capacity()
         return;
     }
     if (use_mh0_adjoint_reuse()) {
+        // M0 is the reverse output adjoint, not the primal input.  Reusing it
+        // is valid for built-in and generated modules alike.
         M0_adj = M0;
         return;
     }
+    if (M0_adj.data() != nullptr && M0_adj.data() == M0.data())
+        M0_adj = decltype(M0_adj)();
     if (M0_adj.extent(0) >= M0.extent(0)
         && M0_adj.extent(1) == M0.extent(1)
         && M0_adj.extent(2) == M0.extent(2))
@@ -2255,6 +3219,7 @@ template <typename Precision>
 void MACEKokkos<Precision>::ensure_mh0_a1_forward_capacity(
     const int num_nodes)
 {
+    reject_legacy_node_major_allocation();
     const int capacity = dual_layer_tiled_plan_active
         ? num_nodes : std::max(num_nodes, execution_planned_receivers);
     if (A1.extent(0) >= static_cast<std::size_t>(capacity)
@@ -2292,6 +3257,7 @@ void MACEKokkos<Precision>::ensure_mh0_phi1_forward_capacity(
     if (channel_count <= 0)
         throw std::invalid_argument(
             "MH0 Phi1 capacity requires a positive channel count.");
+    reject_legacy_node_major_allocation();
     const int capacity = dual_layer_tiled_plan_active
         ? num_nodes : std::max(num_nodes, execution_planned_receivers);
     if (Phi1.extent(0) >= static_cast<std::size_t>(capacity)
@@ -2314,6 +3280,7 @@ template <typename Precision>
 void MACEKokkos<Precision>::ensure_mh0_m1_forward_capacity(
     const int num_nodes)
 {
+    reject_legacy_node_major_allocation();
     const int capacity = (single_layer_tiled_plan_active
             || dual_layer_tiled_plan_active)
         ? num_nodes : std::max(num_nodes, execution_planned_receivers);
@@ -2336,6 +3303,7 @@ template <typename Precision>
 void MACEKokkos<Precision>::ensure_mh0_h2_forward_capacity(
     const int num_nodes)
 {
+    reject_legacy_node_major_allocation();
     const int capacity = (single_layer_tiled_plan_active
             || dual_layer_tiled_plan_active)
         ? num_nodes : std::max(num_nodes, execution_planned_receivers);
@@ -2402,7 +3370,7 @@ bool MACEKokkos<Precision>::use_channel_tiled_phi1() const
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
     return phi1_policy == Phi1Policy::channel_tiled_64
         && !has_field_coupling
-        && mace_admits_low_memory(streamed_edges)
+        && admits_low_memory(streamed_edges)
         && factorized_source_strategy == FactorizedSourceStrategy::jit_plugin
         && jit_device_plugin_ready()
         && jit_device_plugin->supports_tiled_r1()
@@ -2420,7 +3388,7 @@ bool MACEKokkos<Precision>::use_receiver_local_phi1() const
     return phi1_policy == Phi1Policy::receiver_local
         && std::is_same_v<Precision,float>
         && !has_field_coupling
-        && mace_admits_low_memory(streamed_edges)
+        && admits_low_memory(streamed_edges)
         && factorized_source_strategy == FactorizedSourceStrategy::jit_plugin
         && jit_device_plugin_ready()
         && jit_device_plugin->supports_projected_r1()
@@ -2453,7 +3421,7 @@ void MACEKokkos<Precision>::set_phi1_policy(std::string policy)
         if (has_field_coupling)
             throw std::invalid_argument(
                 "experimental Phi1 policies currently support ordinary MACE only.");
-        if (!mace_admits_low_memory(streamed_edges)
+        if (!admits_low_memory(streamed_edges)
             || factorized_source_strategy != FactorizedSourceStrategy::jit_plugin)
             throw std::invalid_argument(
                 "experimental Phi1 policies require direct generated execution.");
@@ -2506,15 +3474,7 @@ std::size_t MACEKokkos<Precision>::phi1_workspace_bytes() const
     std::size_t elements = Phi1.size();
     if (dPhi1.data() != Phi1.data())
         elements += dPhi1.size();
-    return sizeof(Precision)*elements
-        +generic_phi1_source_adjoint_workspace_bytes();
-}
-
-template <typename Precision>
-std::size_t
-MACEKokkos<Precision>::generic_phi1_source_adjoint_workspace_bytes() const
-{
-    return sizeof(double)*H1_adj_fp64_accumulator.size();
+    return sizeof(Precision)*elements;
 }
 
 template <typename Precision>
@@ -2529,7 +3489,7 @@ std::string
 MACEKokkos<Precision>::y_only_direct_harmonics_admission_reason() const
 {
     const bool host_execution =
-        symmetrix::standard_r0::host_execution_space<
+        symmetrix::execution::host_execution_space<
             Kokkos::DefaultExecutionSpace>;
     const bool host_generated_r1 = host_execution
         && factorized_source_strategy == FactorizedSourceStrategy::jit_plugin
@@ -2547,12 +3507,19 @@ MACEKokkos<Precision>::y_only_direct_harmonics_admission_reason() const
     } else if (edge_geometry_policy != EdgeGeometryPolicy::cartesian_f64) {
         return "float64 execution requires Cartesian float64 geometry";
     }
-    if (!mace_admits_low_memory(streamed_edges))
+    if (!admits_low_memory(streamed_edges))
         return "direct execution is not active";
     if (!single_layer_readout
         && (factorized_source_strategy != FactorizedSourceStrategy::jit_plugin
             || !(jit_host_plugin_ready() || jit_device_plugin_ready())))
         return "a matching generated R1 module is not active";
+    // Y-only storage omits the harmonic gradients the generated fixed-weight
+    // R1 reverse recomputes. The native tiled reverse reads Y_grad, so the
+    // storage policy is only serviceable when that generated reverse is the
+    // one the evaluation dispatches to; models that resolve to the
+    // factorized_state profile must retain the gradients.
+    if (!single_layer_readout && !factorized_direct_profile_requested())
+        return "the generated fixed-weight R1 inference is not active";
     if (!standard_r0_module_ready
         || standard_r0_executor == StandardR0Executor::v1)
         return "a compatible standard R0 reverse is not active";
@@ -2601,7 +3568,7 @@ void MACEKokkos<Precision>::set_harmonic_storage_policy(std::string policy)
                     "float64 y-only-direct-v1 requires Cartesian float64 "
                     "geometry.");
         }
-        if (!mace_admits_low_memory(streamed_edges)
+        if (!admits_low_memory(streamed_edges)
             || (!single_layer_readout
                 && (factorized_source_strategy
                         != FactorizedSourceStrategy::jit_plugin
@@ -2903,13 +3870,22 @@ std::size_t MACEKokkos<Precision>::estimate_graph_bytes(
                     {std::size_t(2), receivers, M1_poly_coeff.extent(1),
                      channels, sizeof(Precision)})});
     }
+    std::size_t prepared_r1_bytes = 0;
+#ifdef KOKKOS_ENABLE_CUDA
+    if (direct_foundation_enabled && std::is_same_v<Precision,float>
+        && num_channels == 128 && l_max == 3 && L_max == 1
+        && !single_layer_readout)
+        prepared_r1_bytes = checked_extent_product(
+            "prepared R1 edge metadata",
+            {num_edges, 3*sizeof(int)+sizeof(Precision)});
+#endif
     return checked_extent_sum(
         capacity_bundle ? "low-memory graph" : "speed graph",
         {topology_edge_bytes, topology_node_bytes, reference_edge_bytes,
          directed_force_bytes,
          geometry_bytes, receiver_precision_bytes, receiver_double_bytes,
          feature_precision_bytes, feature_bookkeeping_bytes, retained_delta,
-         policy_workspace_bytes});
+         policy_workspace_bytes, prepared_r1_bytes});
 }
 
 template <typename Precision>
@@ -2952,7 +3928,8 @@ std::size_t MACEKokkos<Precision>::estimate_single_layer_tiled_graph_bytes(
     const std::size_t workspace_precision_scalars = checked_extent_sum(
         "single-layer tiled precision workspace",
         {checked_extent_product(
-             "single-layer tiled A0 workspace", {harmonics, channels}),
+             "single-layer tiled A0 value and adjoint workspace",
+             {std::size_t(2), harmonics, channels}),
          checked_extent_product(
              "single-layer tiled equivariant workspace",
              {std::size_t(2), outputs, channels}),
@@ -2995,12 +3972,12 @@ std::size_t MACEKokkos<Precision>::estimate_single_layer_tiled_graph_bytes(
 template <typename Precision>
 std::string MACEKokkos<Precision>::single_layer_tiled_admission_reason() const
 {
-#ifndef KOKKOS_ENABLE_CUDA
-    return "mh0-single-layer-tiled-v1 currently requires CUDA";
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+    return "mh0-single-layer-tiled-v1 currently requires a CUDA or HIP device";
 #else
     if (!single_layer_readout)
         return "mh0-single-layer-tiled-v1 requires single_layer_readout=true";
-    if (!mace_uses_prepared_execution(streamed_edges))
+    if (!uses_prepared_execution(streamed_edges))
         return "mh0-single-layer-tiled-v1 requires direct prepared execution";
     if (has_field_coupling)
         return "mh0-single-layer-tiled-v1 does not support field coupling";
@@ -3023,12 +4000,12 @@ std::string MACEKokkos<Precision>::single_layer_tiled_admission_reason() const
 template <typename Precision>
 std::string MACEKokkos<Precision>::dual_layer_tiled_admission_reason() const
 {
-#ifndef KOKKOS_ENABLE_CUDA
-    return "mh0-dual-layer-tiled-v1 currently requires CUDA";
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+    return "mh0-dual-layer-tiled-v1 currently requires a CUDA or HIP device";
 #else
     if (single_layer_readout || num_interactions != 2)
         return "mh0-dual-layer-tiled-v1 requires an ordinary two-layer MACE model";
-    if (!mace_uses_prepared_execution(streamed_edges))
+    if (!uses_prepared_execution(streamed_edges))
         return "mh0-dual-layer-tiled-v1 requires direct prepared execution";
     if (has_field_coupling)
         return "mh0-dual-layer-tiled-v1 does not support field coupling";
@@ -3108,7 +4085,8 @@ std::size_t MACEKokkos<Precision>::estimate_dual_layer_tiled_graph_bytes(
     const std::size_t workspace_precision = checked_extent_sum(
         "dual-layer tiled precision workspace",
         {checked_extent_product(
-             "dual-layer tiled A slot", {workspace, harmonics, channels}),
+             "dual-layer tiled A0/A1 value and adjoint slots",
+             {std::size_t(4), workspace, harmonics, channels}),
          checked_extent_product(
              "dual-layer tiled equivariant slot", {workspace, outputs, channels}),
          checked_extent_product(
@@ -3179,7 +4157,7 @@ template <typename Precision>
 typename MACEKokkos<Precision>::LowMemoryPolicy
 MACEKokkos<Precision>::preferred_speed_policy(const std::size_t num_edges) const
 {
-    if (!mace_admits_low_memory(streamed_edges)
+    if (!admits_low_memory(streamed_edges)
         || (!single_layer_readout
             && (factorized_source_strategy != FactorizedSourceStrategy::jit_plugin
                 || !(jit_host_plugin_ready() || jit_device_plugin_ready())))
@@ -3192,7 +4170,7 @@ MACEKokkos<Precision>::preferred_speed_policy(const std::size_t num_edges) const
 
     constexpr std::size_t y_only_throughput_threshold_edges = 40960;
     constexpr bool host_execution =
-        symmetrix::standard_r0::host_execution_space<
+        symmetrix::execution::host_execution_space<
             Kokkos::DefaultExecutionSpace>;
 #if defined(KOKKOS_ENABLE_CUDA)
     constexpr bool cuda_fp32_execution = std::is_same_v<Precision, float>;
@@ -3268,7 +4246,13 @@ void MACEKokkos<Precision>::apply_low_memory_policy(
         if (!m1_polynomial_policy_pinned)
             set_m1_polynomial_policy("recompute");
         if (!mh0_state_policy_pinned)
-            set_mh0_state_policy("reuse-adjoints-v1");
+            // The execution observer (and parameter gradients) hold a forward
+            // field beside its adjoint, so the capacity bundle requests the
+            // policy their admission requires instead of adjoint reuse.
+            set_mh0_state_policy(
+                factorized_observer_enabled
+                || execution_parameter_gradients_enabled
+                ? "full-retention-v1" : "reuse-adjoints-v1");
         set_phi1_policy("retained");
         if (!edge_geometry_policy_pinned) {
             if constexpr (std::is_same_v<Precision,float>)
@@ -3278,7 +4262,7 @@ void MACEKokkos<Precision>::apply_low_memory_policy(
         }
         if (!readout_policy_pinned)
             set_readout_policy("recompute");
-        if (symmetrix::standard_r0::host_execution_space<
+        if (symmetrix::execution::host_execution_space<
                 Kokkos::DefaultExecutionSpace>)
             set_standard_r0_executor("v2_receiver");
         if (!harmonic_storage_policy_pinned)
@@ -3298,11 +4282,102 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
     const int num_receivers,
     const int num_feature_nodes,
     const std::size_t num_edges,
-    const std::span<const int> num_neigh)
+    const std::span<const int> num_neigh,
+    const bool graph_carries_positions_geometry)
 {
     if (num_neigh.size() != static_cast<std::size_t>(num_receivers))
         throw std::invalid_argument(
             "Single-layer workspace planning requires one degree per receiver.");
+    // Checked candidate memory admission runs here, before every graph
+    // allocation in the caller (reserve_factorized_graph_device_capacity and
+    // reserve_prepared_geometry_state_capacity both happen after this
+    // function returns). The candidate plan never shares node-major feature
+    // buffers, so its exact bytes are planned separately from the legacy
+    // estimates below.
+    const bool foundation_pipeline_planning =
+        direct_foundation_pipeline_enabled && foundation_pipeline_ready();
+    std::size_t foundation_pipeline_planned_bytes = 0;
+    if (foundation_pipeline_planning) {
+        // The plan is a function of the receivers. With ghost features the
+        // prepared graph is expanded so every local feature becomes a
+        // receiver row: every per-node slab then carries the ghost fraction,
+        // and the two H1 slabs hold one row per feature node. Field coupling
+        // and non-identity receiver maps were already refused when the graph
+        // was prepared.
+        foundation_pipeline_planned_bytes = checked_extent_sum(
+            "foundation pipeline plan",
+            {foundation_pipeline_workspace_estimate(
+                 num_receivers, num_edges, static_cast<int>(num_feature_nodes)),
+             foundation_pipeline_fixed_table_bytes()});
+    }
+    // The tiled staged plan is selected only by an explicit request (the
+    // fixed-workspace opt-in); automatic capacity keeps the untiled plan
+    // and capacity_retained. The candidate list publishes the tiled plan
+    // only while it is the selected one, never beside another plan.
+    foundation_pipeline_tiled_plan_active = foundation_pipeline_planning
+        && use_tiled_execution_;
+    if (foundation_pipeline_planning)
+        foundation_pipeline_plan_id = foundation_pipeline_tiled_plan_active
+            ? "foundation-pipeline-v3-tiled"
+            : "foundation-pipeline-v2-active-csr";
+    // The tiled plan's row slabs are the tile, so its requirement is not
+    // the untiled plan's: an explicit tiled request is admitted by the
+    // bytes its own walk allocates. The bound reads the candidate graph's
+    // degrees, never the evaluator's published tile, which still describes
+    // the graph the last preparation or walk left behind. The sum of the
+    // slab_rows largest degrees bounds every tile's listed edges under any
+    // row order, and a tile's active edges never exceed its listed edges,
+    // so the walk cannot allocate past this bound.
+    std::size_t foundation_pipeline_required_bytes =
+        foundation_pipeline_planned_bytes;
+    if (foundation_pipeline_tiled_plan_active) {
+        const std::size_t slab_rows = std::min(
+            static_cast<std::size_t>(num_receivers),
+            static_cast<std::size_t>(
+                std::max(single_layer_workspace_receiver_limit, 1)));
+        for (const int degree : num_neigh)
+            if (degree < 0)
+                throw std::invalid_argument(
+                    "Single-layer workspace planning found a negative degree.");
+        std::vector<int> largest_degrees(slab_rows);
+        const auto largest_end = std::partial_sort_copy(
+            num_neigh.begin(), num_neigh.end(),
+            largest_degrees.begin(), largest_degrees.end(),
+            [] (const int left, const int right) { return left > right; });
+        std::size_t tile_edge_bound = 0;
+        for (auto degree = largest_degrees.begin();
+                degree != largest_end; ++degree)
+            tile_edge_bound = checked_extent_sum(
+                "tiled staged plan tile edges",
+                {tile_edge_bound, static_cast<std::size_t>(*degree)});
+        foundation_pipeline_required_bytes = checked_extent_sum(
+            "foundation pipeline tiled plan",
+            {foundation_pipeline_workspace_estimate_tiled(
+                 num_receivers, num_feature_nodes, slab_rows,
+                 tile_edge_bound),
+             foundation_pipeline_fixed_table_bytes(),
+             foundation_pipeline_tiled_graph_bytes(
+                 static_cast<std::size_t>(num_receivers), num_edges,
+                 graph_carries_positions_geometry)});
+        // A candidate graph without positions geometry hands the walk
+        // explicit xyz/radii, which its cursor holds at the whole-graph
+        // candidate extent; the estimate above counts that staging at the
+        // tile edge bound. The requirement counts the listed edges instead.
+        // The bound is a sum of the slab's degrees and the listed edges are
+        // their total, so the difference is never negative.
+        if (!graph_carries_positions_geometry) {
+            if (num_edges < tile_edge_bound)
+                throw std::logic_error(
+                    "Tiled staged plan edge bound exceeds the candidate "
+                    "edge count.");
+            foundation_pipeline_required_bytes = checked_extent_sum(
+                "foundation pipeline tiled plan cursor staging",
+                {foundation_pipeline_required_bytes,
+                 checked_extent_product(
+                     "tiled staged plan cursor staging",
+                     {num_edges - tile_edge_bound, 4u, sizeof(double)})});
+        }
+    }
     single_layer_tiled_plan_active = false;
     dual_layer_tiled_plan_active = false;
     single_layer_workspace_active_capacity = 0;
@@ -3311,7 +4386,13 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
     dual_layer_workspace_active_edge_capacity = 0;
     const std::string y_only_admission =
         y_only_direct_harmonics_admission_reason();
-    const LowMemoryPolicy speed_policy = preferred_speed_policy(num_edges);
+    // The staged planner's automatic capacity request retains harmonics at
+    // every graph size: the throughput arm's Y-only selection is a
+    // whole-module plan. An explicit speed request still derives it.
+    const LowMemoryPolicy speed_policy =
+        foundation_pipeline_planning && low_memory_request
+        ? LowMemoryPolicy::capacity_retained
+        : preferred_speed_policy(num_edges);
     const bool speed_uses_capacity_bundle =
         speed_policy != LowMemoryPolicy::speed;
     const bool speed_retains_harmonic_gradients =
@@ -3391,6 +4472,11 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
         execution_plan_debug_id_ == "mh0-dual-layer-tiled-v1";
 
     const auto selected_capacity_policy = [&] {
+        // The foundation pipeline composes stage kernels that read the
+        // retained harmonic arrays; Y-only storage is not a candidate plan
+        // for it, so automatic capacity selection must not pick it.
+        if (foundation_pipeline_planning)
+            return LowMemoryPolicy::capacity_retained;
         return y_only_admission.empty()
             ? LowMemoryPolicy::capacity_y_only
             : LowMemoryPolicy::capacity_retained;
@@ -3399,6 +4485,50 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
         if (!y_only_admission.empty())
             reason += "; Y-only unavailable: "+y_only_admission;
         return reason;
+    };
+    // The foundation pipeline cannot run a tiled or Y-only plan, so it is
+    // refused ahead of every selection branch that would apply a memory
+    // policy or set a tiled flag: a refused evaluator keeps its state. The
+    // arms mirror the selection chain in its order, an inadmissible debug
+    // pin stays with the branch that names its admission reason, and the
+    // heuristic tiled boundary exists only when the device was queried.
+    // The staged tiled request is spelled use_tiled_execution, so it is
+    // judged by its own requirement below.
+    // check_foundation_pipeline_plan_conflicts remains the last defence.
+    const auto refuse_foundation_pipeline_plan = [&] (const bool device_queried) {
+        if (!foundation_pipeline_planning)
+            return;
+        std::string refused;
+        if (debug_dual_layer_tiled || debug_single_layer_tiled
+            || debug_capacity_y_only || debug_capacity_retained) {
+            if (debug_dual_layer_tiled && dual_layer_tiled_admission.empty())
+                refused = "mh0-dual-layer-tiled-v1";
+            else if (debug_single_layer_tiled
+                && single_layer_tiled_admission.empty())
+                refused = "mh0-single-layer-tiled-v1";
+            else if (debug_capacity_y_only && y_only_admission.empty())
+                refused = "mh0-direct-capacity-y-only";
+        } else if (
+            device_queried
+            && low_memory_request
+            && low_memory_speed_estimate > low_memory_available
+            && use_tiled_execution_
+            && !foundation_pipeline_tiled_plan_active
+            && low_memory_capacity_y_only_estimate > low_memory_available
+            && (single_layer_readout
+                ? single_layer_tiled_admission.empty()
+                    && single_layer_tiled_estimate
+                        < low_memory_capacity_y_only_estimate
+                : dual_layer_tiled_admission.empty()
+                    && dual_layer_tiled_estimate
+                        < low_memory_capacity_y_only_estimate))
+        {
+            refused = single_layer_readout
+                ? "mh0-single-layer-tiled-v1" : "mh0-dual-layer-tiled-v1";
+        }
+        if (!refused.empty())
+            throw std::invalid_argument(
+                foundation_pipeline_plan_refusal(refused));
     };
 
     bool memory_info_available = true;
@@ -3464,6 +4594,7 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
         low_memory_device_total = 0;
         low_memory_reserve = 0;
         low_memory_available = 0;
+        refuse_foundation_pipeline_plan(false);
         if (debug_dual_layer_tiled) {
             const auto rejection = dual_layer_tiled_admission_reason();
             if (!rejection.empty())
@@ -3559,6 +4690,16 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
         execution_planned_receivers = num_receivers;
         execution_planned_feature_nodes = num_feature_nodes;
         execution_planned_edges = static_cast<int>(num_edges);
+        if (foundation_pipeline_planning) {
+            // Without a device query the byte budget is advisory, but the
+            // candidate must still fail closed on conflicting policies and
+            // its exact bytes must reach the plan total before allocation.
+            check_foundation_pipeline_plan_conflicts();
+            low_memory_selected_estimate = checked_extent_sum(
+                "foundation pipeline selected plan",
+                {low_memory_selected_estimate,
+                 foundation_pipeline_required_bytes});
+        }
         execution_planned_bytes = low_memory_selected_estimate;
         execution_capacity_selection_reason =
             "exact active capacity: device memory query unavailable";
@@ -3576,6 +4717,26 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
         : low_memory_device_free+previous_selected_estimate;
     low_memory_available = reclaimable > low_memory_reserve
         ? reclaimable-low_memory_reserve : 0;
+    // Ahead of the byte admission: the plan conflict does not depend on the
+    // memory budget, and at a tiled boundary the staged workspace routinely
+    // exceeds it, which would otherwise hide the named refusal.
+    refuse_foundation_pipeline_plan(true);
+    if (foundation_pipeline_planning
+        && foundation_pipeline_required_bytes > low_memory_available)
+        throw std::invalid_argument(
+            "Foundation pipeline memory plan requires "
+            +std::to_string(foundation_pipeline_required_bytes)
+            +" device bytes ("
+            +(foundation_pipeline_tiled_plan_active
+                ? (graph_carries_positions_geometry
+                    ? "tiled candidate workspace bound"
+                    : "tiled candidate workspace bound plus the cursor's "
+                      "explicit geometry staging")
+                : "exact candidate workspace")
+            +" plus fixed model tables) but only "
+            +std::to_string(low_memory_available)
+            +" bytes are available after the reserve; reduce the graph or "
+            "free device memory before prepared evaluation.");
 
     bool capacity_bundle = false;
     bool retain_harmonic_gradients = true;
@@ -3642,7 +4803,8 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
         low_memory_selection_reason =
             "speed selection: estimated speed graph bytes fit available "
             "device memory after reserve";
-    } else if (allow_fixed_workspace_
+    } else if (use_tiled_execution_
+        && !foundation_pipeline_tiled_plan_active
         && (single_layer_readout
             ? single_layer_tiled_admission.empty()
             : dual_layer_tiled_admission.empty())
@@ -3691,11 +4853,18 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
     }
 
     const int geometric_capacity = select_geometric_capacity();
+    if (foundation_pipeline_planning) {
+        check_foundation_pipeline_plan_conflicts();
+    }
+
     const std::size_t geometry_bytes_per_edge =
         estimate_geometry_bytes_per_edge(
             capacity_bundle, retain_harmonic_gradients);
     const std::size_t geometric_estimate = estimate_with_geometry_capacity(
         exact_estimate, geometry_bytes_per_edge, geometric_capacity);
+    // The plan's bytes were admitted above, so the growth comparison's
+    // subtraction stays in range even when the tiled requirement is below
+    // the untiled plan's.
     if (capacity_bundle) {
         execution_geometry_planned_capacity_edges = static_cast<int>(num_edges);
         low_memory_selected_estimate = exact_estimate;
@@ -3715,7 +4884,8 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
         execution_geometry_planned_capacity_edges = geometric_capacity;
         low_memory_selected_estimate = geometric_estimate;
         execution_geometry_growth_reason = "existing capacity reused";
-    } else if (geometric_estimate <= low_memory_available) {
+    } else if (geometric_estimate
+        <= low_memory_available-foundation_pipeline_required_bytes) {
         execution_geometry_planned_capacity_edges = geometric_capacity;
         low_memory_selected_estimate = geometric_estimate;
         execution_geometry_growth_reason =
@@ -3725,6 +4895,12 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
         low_memory_selected_estimate = exact_estimate;
         execution_geometry_growth_reason =
             "exact growth: geometric headroom exceeds available device memory";
+    }
+    if (foundation_pipeline_planning) {
+        low_memory_selected_estimate = checked_extent_sum(
+            "foundation pipeline selected plan",
+            {low_memory_selected_estimate,
+             foundation_pipeline_required_bytes});
     }
 
     execution_active_receivers = num_receivers;
@@ -3740,7 +4916,13 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
         refresh_execution_plan_report();
         return;
     }
-    if (!low_memory_request || !capacity_bundle) {
+    // The foundation pipeline stages the active graph exactly, and its plan
+    // candidate quotes the workspace that walk allocates from the planned
+    // counts; the repeated-run high-water headroom below reserves the legacy
+    // shared geometry, schedule and results state alone, so a staged
+    // evaluator keeps its planned counts at the active graph.
+    if (!low_memory_request || !capacity_bundle
+        || foundation_pipeline_planning) {
         refresh_execution_plan_report();
         return;
     }
@@ -3838,19 +5020,73 @@ void MACEKokkos<Precision>::select_low_memory_policy_for_graph(
 }
 
 template <typename Precision>
+symmetrix::execution::PlanCandidateSpace
+MACEKokkos<Precision>::plan_candidate_space() const
+{
+    using symmetrix::execution::PlanCandidateEvaluation;
+    using symmetrix::execution::PlanCandidateSpace;
+    // A fixed-workspace plan is qualified only when the caller opts in
+    // explicitly; the caller's own admission reason explains the rest.
+    const auto tiled_evaluation = [this] (
+        const bool permitted, const std::string& reason,
+        const std::size_t estimate) {
+        return PlanCandidateEvaluation{
+            permitted && reason.empty(),
+            estimate,
+            !permitted
+                ? fixed_workspace_opt_in_reason()
+                : reason.empty() ? std::string("qualified") : reason};
+    };
+    PlanCandidateSpace space;
+    space.declare("mh0-direct-speed", [this] {
+        const bool memory_budget_available = low_memory_device_total != 0;
+        return PlanCandidateEvaluation{
+            true,
+            low_memory_speed_estimate,
+            !memory_budget_available
+                ? "memory query unavailable"
+                : low_memory_speed_estimate <= low_memory_available
+                ? "estimated fit" : "exceeds advisory memory budget"};
+    });
+    space.declare("mh0-direct-capacity-y-only", [this] {
+        const auto reason = y_only_direct_harmonics_admission_reason();
+        return PlanCandidateEvaluation{
+            reason.empty(),
+            low_memory_capacity_y_only_estimate,
+            reason.empty() ? std::string("qualified") : reason};
+    });
+    space.declare("mh0-direct-capacity-retained", [this] {
+        return PlanCandidateEvaluation{
+            true, low_memory_capacity_retained_estimate, "qualified"};
+    });
+    space.declare("mh0-single-layer-tiled-v1", [this, tiled_evaluation] {
+        return tiled_evaluation(
+            use_tiled_execution_
+                || execution_plan_debug_id_ == "mh0-single-layer-tiled-v1",
+            single_layer_tiled_admission_reason(), single_layer_tiled_estimate);
+    });
+    space.declare("mh0-dual-layer-tiled-v1", [this, tiled_evaluation] {
+        return tiled_evaluation(
+            use_tiled_execution_
+                || execution_plan_debug_id_ == "mh0-dual-layer-tiled-v1",
+            dual_layer_tiled_admission_reason(), dual_layer_tiled_estimate);
+    });
+    return space;
+}
+
+template <typename Precision>
 void MACEKokkos<Precision>::refresh_execution_plan_report()
 {
-    if (!mace_uses_direct_execution(streamed_edges))
+    if (!uses_direct_execution(streamed_edges))
         return;
 
-    const auto y_only_reason = y_only_direct_harmonics_admission_reason();
     const bool memory_budget_available = low_memory_device_total != 0;
     const auto single_layer_tiled_reason =
         single_layer_tiled_admission_reason();
     const auto dual_layer_tiled_reason = dual_layer_tiled_admission_reason();
-    const bool single_layer_tiled_permitted = allow_fixed_workspace_
+    const bool single_layer_tiled_permitted = use_tiled_execution_
         || execution_plan_debug_id_ == "mh0-single-layer-tiled-v1";
-    const bool dual_layer_tiled_permitted = allow_fixed_workspace_
+    const bool dual_layer_tiled_permitted = use_tiled_execution_
         || execution_plan_debug_id_ == "mh0-dual-layer-tiled-v1";
     const bool applicable_tiled_permitted = single_layer_readout
         ? single_layer_tiled_permitted : dual_layer_tiled_permitted;
@@ -3858,9 +5094,6 @@ void MACEKokkos<Precision>::refresh_execution_plan_report()
         ? single_layer_tiled_reason : dual_layer_tiled_reason;
     const std::size_t applicable_tiled_estimate = single_layer_readout
         ? single_layer_tiled_estimate : dual_layer_tiled_estimate;
-    const std::string fixed_workspace_opt_in_reason =
-        "fixed-workspace execution requires explicit opt-in via "
-        "allow_fixed_workspace";
     execution_plan_.available_bytes = low_memory_available;
     execution_plan_.reserve_bytes = low_memory_reserve;
     execution_plan_.state = "active";
@@ -3874,6 +5107,13 @@ void MACEKokkos<Precision>::refresh_execution_plan_report()
         && (!applicable_tiled_permitted
             || !applicable_tiled_reason.empty()
             || applicable_tiled_estimate > low_memory_available);
+    const bool foundation_pipeline_planning =
+        direct_foundation_pipeline_enabled && foundation_pipeline_ready();
+    if (foundation_pipeline_planning)
+        execution_plan_.selected_id = foundation_pipeline_tiled_plan_active
+            ? "foundation-pipeline-v3-tiled"
+            : "foundation-pipeline-v2-active-csr";
+    else
     execution_plan_.selected_id = execution_plan_.requested_profile
             == symmetrix::execution::ExecutionProfile::speed
         ? "mh0-direct-speed"
@@ -3887,32 +5127,591 @@ void MACEKokkos<Precision>::refresh_execution_plan_report()
             ? "mh0-direct-capacity-y-only"
             : "mh0-direct-capacity-retained";
     execution_plan_.selection_reason = low_memory_selection_reason;
-    execution_plan_.candidates = {
-        {"mh0-direct-speed", true, low_memory_speed_estimate,
-            !memory_budget_available
-                ? "memory query unavailable"
-                : low_memory_speed_estimate <= low_memory_available
-                ? "estimated fit" : "exceeds advisory memory budget"},
-        {"mh0-direct-capacity-y-only", y_only_reason.empty(),
-            low_memory_capacity_y_only_estimate,
-            y_only_reason.empty() ? "qualified" : y_only_reason},
-        {"mh0-direct-capacity-retained", true,
-            low_memory_capacity_retained_estimate, "qualified"},
-        {"mh0-single-layer-tiled-v1",
-            single_layer_tiled_permitted && single_layer_tiled_reason.empty(),
-            single_layer_tiled_estimate,
-            !single_layer_tiled_permitted
-                ? fixed_workspace_opt_in_reason
-                : single_layer_tiled_reason.empty()
-                    ? "qualified" : single_layer_tiled_reason},
-        {"mh0-dual-layer-tiled-v1",
-            dual_layer_tiled_permitted && dual_layer_tiled_reason.empty(),
-            dual_layer_tiled_estimate,
-            !dual_layer_tiled_permitted
-                ? fixed_workspace_opt_in_reason
-                : dual_layer_tiled_reason.empty()
-                    ? "qualified" : dual_layer_tiled_reason},
+    execution_plan_.candidates = plan_candidate_space().evaluate();
+    if (foundation_pipeline_planning)
+        execution_plan_.candidates.push_back(
+            {"foundation-pipeline-v2-active-csr", true,
+                checked_extent_sum(
+                    "foundation pipeline plan",
+                    {foundation_pipeline_workspace_estimate(
+                        execution_planned_receivers,
+                        static_cast<std::size_t>(execution_planned_edges),
+                        execution_planned_feature_nodes),
+                     foundation_pipeline_fixed_table_bytes()}),
+                "exact candidate workspace plus uploaded fixed model tables; "
+                "legacy rows remain conservative bounds on the shared "
+                "geometry, schedule and results state"});
+    if (foundation_pipeline_planning && foundation_pipeline_tiled_plan_active)
+        // The tiled candidate is published only while it is the selected
+        // plan, so it never appears beside another selected plan.
+        execution_plan_.candidates.push_back(
+            {"foundation-pipeline-v3-tiled", true,
+                foundation_pipeline_workspace_estimate_tiled(
+                    foundation_pipeline_row_group_offsets.empty()
+                        ? 0
+                        : static_cast<int>(
+                            foundation_pipeline_row_group_offsets.back())),
+                "explicit request selected the tiled staged walk: "
+                "tile-sized row slabs with the tile's compact stream; its "
+                "per-edge terms and the plan's fixed tables are quoted once "
+                "the first walk has published the tile"});
+    execution_plan_.bindings = family_binding_report().bindings;
+    execution_plan_.binding_report_version = 1;
+}
+
+// --- Family adapter interface ----------------------------------------------
+// Each member delegates to the MH-0 entry point that already owns the
+// behaviour, so the neutral lifecycle adds no second execution path.  The
+// program is compiled from the model state this evaluator already parsed and
+// the registry's predicates read this evaluator's own readiness flags, so the
+// binding report states what this instance can actually run.
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::family_execution_target() const
+{
+    return symmetrix::execution::host_execution_space<Kokkos::DefaultExecutionSpace>
+        ? "host"
+        : ::DeviceBackendTraits<
+            Kokkos::DefaultExecutionSpace>::backend_name;
+}
+
+template <typename Precision>
+symmetrix::execution::FamilyCapabilities
+MACEKokkos<Precision>::family_capabilities() const
+{
+    using symmetrix::execution::FamilyCapabilities;
+    const bool host_build =
+        symmetrix::execution::host_execution_space<Kokkos::DefaultExecutionSpace>;
+    FamilyCapabilities capabilities;
+    capabilities.target = family_execution_target();
+    capabilities.precision =
+        std::is_same_v<Precision, float> ? "float32" : "float64";
+    // The reference tier now reports only that this is a host build, which
+    // can run the prepared route without a generated artifact; mace-torch is
+    // the reference implementation. The portable tier is the prepared Kokkos
+    // path, which every direct model admits without an artifact; the generated
+    // tier is the JIT/RTC artifact or a frozen built-in module.
+    capabilities.reference_ready = host_build;
+    capabilities.portable_ready = supports_factorized();
+    capabilities.generated_ready = jit_host_plugin_ready()
+        || jit_device_plugin_ready() || r0_device_module_ready()
+        || m0_device_module_ready() || m0_host_plugin_ready();
+    capabilities.stress = true;
+    capabilities.field = has_field_coupling;
+    capabilities.parameter_gradients = supports_factorized();
+    // A host artifact is always loadable; a device artifact needs a device
+    // execution space, and a CUDA-capable host build can still stage one.
+    capabilities.loads_host_artifact = true;
+    capabilities.loads_device_artifact = !host_build || device_cuda_available();
+    return capabilities;
+}
+
+template <typename Precision>
+symmetrix::execution::Program MACEKokkos<Precision>::compile_program() const
+{
+    using symmetrix::execution::BufferContract;
+    using symmetrix::execution::LayoutContract;
+    using symmetrix::execution::OperatorKind;
+    using symmetrix::execution::OperatorNode;
+    using symmetrix::execution::Program;
+    const int channels = num_channels;
+    const int l_max = L_max;
+    const int interactions = num_interactions;
+    const std::size_t node_width = static_cast<std::size_t>(channels)
+        * static_cast<std::size_t>((l_max + 1) * (l_max + 1));
+    const auto node_buffer = [node_width] (const char* name) {
+        BufferContract buffer;
+        buffer.name = name;
+        buffer.dtype = "float64";
+        buffer.shape = {0, node_width};
+        // The irreps string is empty: this family expresses its node layout by
+        // the (extent, order) pair, which is itself contract data.
+        buffer.layout = LayoutContract{"lane_major", "", 1};
+        return buffer;
     };
+    const auto edge_buffer = [node_width] (const char* name) {
+        BufferContract buffer;
+        buffer.name = name;
+        buffer.dtype = "float64";
+        buffer.shape = {0, node_width};
+        buffer.layout = LayoutContract{"edge_major", "", 1};
+        return buffer;
+    };
+    Program program;
+    program.family = "MH-0 compact model";
+    program.precision =
+        std::is_same_v<Precision, float> ? "float32" : "float64";
+    program.version = 1;
+    const auto declare = [&program] (
+        const OperatorKind kind, const std::string& id,
+        const std::string& capability_key) {
+        OperatorNode node;
+        node.kind = kind;
+        node.id = id;
+        node.capability_key = capability_key;
+        program.operators.push_back(std::move(node));
+        return &program.operators.back();
+    };
+    {
+        OperatorNode node;
+        node.kind = OperatorKind::geometry;
+        node.id = "mh0.geometry";
+        node.capability_key = "geometry";
+        BufferContract coordinates;
+        coordinates.name = "reference_positions";
+        coordinates.dtype = "float64";
+        coordinates.shape = {0, 3};
+        coordinates.layout = LayoutContract{"node_major", "", 1};
+        node.inputs.push_back(std::move(coordinates));
+        BufferContract geometry;
+        geometry.name = "edge_geometry";
+        geometry.dtype = "float64";
+        geometry.shape = {0, 4};
+        geometry.layout = LayoutContract{"edge_major", "", 1};
+        node.outputs.push_back(std::move(geometry));
+        node.parameters.emplace_back("r_cut", r_cut);
+        program.operators.push_back(std::move(node));
+    }
+    for (int interaction = 0; interaction < interactions; ++interaction) {
+        const std::string prefix =
+            "mh0.interaction" + std::to_string(interaction);
+        auto* radial = declare(OperatorKind::radial, prefix + ".r0", "r0");
+        radial->parameters.emplace_back("interaction", interaction);
+        radial->parameters.emplace_back("channels", channels);
+        auto* harmonics = declare(OperatorKind::spherical_harmonic,
+            prefix + ".harmonics", "harmonics");
+        harmonics->parameters.emplace_back("l_max", l_max);
+        auto* product = declare(OperatorKind::tensor_product,
+            prefix + ".m0", "m0");
+        product->parameters.emplace_back("interaction", interaction);
+        product->parameters.emplace_back("channels", channels);
+        auto* first_linear = declare(OperatorKind::linear,
+            prefix + ".h1", "h1");
+        first_linear->parameters.emplace_back("channels", channels);
+        auto* phi1 = declare(OperatorKind::tensor_product,
+            prefix + ".phi1", "phi1");
+        phi1->parameters.emplace_back("interaction", interaction);
+        auto* second = declare(OperatorKind::linear, prefix + ".a1", "a1");
+        second->parameters.emplace_back("channels", channels);
+        auto* m1 = declare(OperatorKind::tensor_product, prefix + ".m1", "m1");
+        m1->parameters.emplace_back("interaction", interaction);
+        auto* third = declare(OperatorKind::linear, prefix + ".h2", "h2");
+        third->parameters.emplace_back("channels", channels);
+    }
+    {
+        OperatorNode node;
+        node.kind = OperatorKind::readout;
+        node.id = "mh0.readout";
+        node.capability_key = "readout";
+        node.inputs.push_back(node_buffer("node_features"));
+        node.parameters.emplace_back("channels", channels);
+        node.parameters.emplace_back("single_layer_readout",
+            single_layer_readout ? 1.0 : 0.0);
+        program.operators.push_back(std::move(node));
+    }
+    if (has_zbl) {
+        OperatorNode node;
+        node.kind = OperatorKind::pair_energy;
+        node.id = "mh0.pair_energy";
+        node.capability_key = "pair_energy";
+        node.inputs.push_back(edge_buffer("edge_distances"));
+        node.parameters.emplace_back("r_cut", r_cut);
+        program.operators.push_back(std::move(node));
+    }
+    // The two lifecycle reductions are operators of the pipeline too, and each
+    // has a portable implementation, so binding them keeps the report complete
+    // over the prepared lifecycle.
+    for (const char* key : {"reduce_forces", "reduce_stress"}) {
+        OperatorNode node;
+        node.kind = OperatorKind::reduction;
+        node.id = std::string("mh0.") + key;
+        node.capability_key = key;
+        node.inputs.push_back(node_buffer("node_adjoint"));
+        program.operators.push_back(std::move(node));
+    }
+    program.fingerprint = symmetrix::execution::program_fingerprint(program);
+    return program;
+}
+
+template <typename Precision>
+symmetrix::execution::ImplementationRegistry
+MACEKokkos<Precision>::family_implementation_registry() const
+{
+    using symmetrix::execution::FamilyCapabilities;
+    using symmetrix::execution::ImplementationDescriptor;
+    using symmetrix::execution::ImplementationRegistry;
+    using symmetrix::execution::ImplementationTier;
+    using symmetrix::execution::OperatorKind;
+    using symmetrix::execution::PrecisionPolicy;
+    // The portable tier is the generic Kokkos implementation the direct path
+    // runs without an artifact; the frozen tier is a legacy built-in module
+    // that is only admitted for the single-layer contracts that ship it and is
+    // never created anew; the generated tier is the MH-0 JIT/RTC artifact.
+    // Every predicate reads this evaluator's own readiness flags, so a binding
+    // states what this instance can run.
+    const std::string target = family_execution_target();
+    const std::string precision_name =
+        std::is_same_v<Precision, float> ? "float32" : "float64";
+    const PrecisionPolicy policy{precision_name, "float64"};
+    const bool generated_r1 =
+        jit_host_plugin_ready() || jit_device_plugin_ready();
+    const bool generated_r0 = r0_device_module_ready() || r0_host_plugin_ready();
+    const bool generated_m0 = m0_device_module_ready() || m0_host_plugin_ready();
+    const bool generated_m1 = m1_device_module_ready() || m1_host_plugin_ready();
+    ImplementationRegistry registry;
+    const auto declare = [&registry, target, policy] (
+        const std::string& id, const OperatorKind kind,
+        const std::string& capability_key, const ImplementationTier tier,
+        std::function<bool()> qualified) {
+        ImplementationDescriptor descriptor;
+        descriptor.id = id;
+        descriptor.kind = kind;
+        descriptor.capability_key = capability_key;
+        descriptor.tier = tier;
+        descriptor.target = target;
+        descriptor.precision = policy;
+        descriptor.capabilities.target = target;
+        descriptor.capabilities.precision = policy.compute;
+        descriptor.qualified =
+            [available = std::move(qualified)] (const auto&) {
+                return available();
+            };
+        registry.declare(std::move(descriptor));
+    };
+    declare("generic_geometry", OperatorKind::geometry, "geometry",
+        ImplementationTier::portable, [] { return true; });
+    declare("generic_r0", OperatorKind::radial, "r0",
+        ImplementationTier::portable,
+        [this] { return supports_factorized(); });
+    declare("builtin_r0", OperatorKind::radial, "r0",
+        ImplementationTier::frozen,
+        [this] { return standard_r0_module_ready; });
+    declare("generated_r0", OperatorKind::radial, "r0",
+        ImplementationTier::generated,
+        [this, generated_r0] { return generated_r0; });
+    declare("generic_harmonics", OperatorKind::spherical_harmonic, "harmonics",
+        ImplementationTier::portable, [] { return true; });
+    declare("generic_m0", OperatorKind::tensor_product, "m0",
+        ImplementationTier::portable,
+        [this] { return supports_factorized(); });
+    declare("builtin_m0", OperatorKind::tensor_product, "m0",
+        ImplementationTier::frozen,
+        [this] { return standard_m0_module_ready; });
+    declare("generated_m0", OperatorKind::tensor_product, "m0",
+        ImplementationTier::generated,
+        [this, generated_m0] { return generated_m0; });
+#if defined(KOKKOS_ENABLE_CUDA) && defined(KOKKOSKERNELS_ENABLE_TPL_CUBLAS)
+    // The strided-batched BLAS implementation of the A1 contraction, declared
+    // only where it can run: a CUDA target with the cuBLAS TPL.  Host and HIP
+    // targets keep the generic Kokkos implementation declared below, so their
+    // execution is unchanged and no HIP strided-batched route is claimed.
+    declare("blas_batched_a1", OperatorKind::linear, "a1",
+        ImplementationTier::portable,
+        [this] { return admits_batched_a1_blas(); });
+#endif
+#if defined(KOKKOS_ENABLE_CUDA)
+    // The fused H2 stages, declared only where they can run: a CUDA target.
+    // Declared before the generic H2 implementation so it wins the
+    // portable-tier tie-break.  Host and HIP targets keep the generic Kokkos
+    // implementation declared below, so their execution is unchanged and no HIP
+    // route is claimed.
+    declare("device_h2_stages", OperatorKind::linear, "h2",
+        ImplementationTier::portable,
+        [this] { return admits_device_h2_stages(); });
+#endif
+    for (const char* key : {"h1", "a1", "h2"}) {
+        declare(std::string("generic_") + key, OperatorKind::linear, key,
+            ImplementationTier::portable,
+            [this] { return supports_factorized(); });
+    }
+#if defined(KOKKOS_ENABLE_CUDA)
+    // The per-output-element implementation of the M1 polynomial forward,
+    // declared only where it can run: a CUDA target.  It is declared before the
+    // generic M1 implementation, so it wins the portable-tier tie-break.  Host
+    // and HIP targets keep the generic Kokkos implementation declared below, so
+    // their execution is unchanged and no HIP route is claimed.
+    declare("device_m1_terms", OperatorKind::tensor_product, "m1",
+        ImplementationTier::portable,
+        [this] { return admits_m1_device_terms(); });
+#endif
+    declare("generic_phi1", OperatorKind::tensor_product, "phi1",
+        ImplementationTier::portable,
+        [this] { return supports_factorized(); });
+    declare("generated_phi1", OperatorKind::tensor_product, "phi1",
+        ImplementationTier::generated,
+        [this, generated_r1] { return generated_r1; });
+    declare("generic_m1", OperatorKind::tensor_product, "m1",
+        ImplementationTier::portable,
+        [this] { return supports_factorized(); });
+    declare("builtin_m1", OperatorKind::tensor_product, "m1",
+        ImplementationTier::frozen,
+        [this] { return standard_m1_module_ready; });
+    declare("generated_m1", OperatorKind::tensor_product, "m1",
+        ImplementationTier::generated,
+        [generated_m1] { return generated_m1; });
+    declare("generic_readout", OperatorKind::readout, "readout",
+        ImplementationTier::portable,
+        [this] { return supports_factorized(); });
+    declare("generated_readout", OperatorKind::readout, "readout",
+        ImplementationTier::generated,
+        [this, generated_r1] { return generated_r1; });
+    declare("generic_pair_energy", OperatorKind::pair_energy, "pair_energy",
+        ImplementationTier::portable, [] { return true; });
+    declare("generic_reduce_forces", OperatorKind::reduction, "reduce_forces",
+        ImplementationTier::portable, [] { return true; });
+    declare("generic_reduce_stress", OperatorKind::reduction, "reduce_stress",
+        ImplementationTier::portable, [] { return true; });
+    // The readiness flags above say what each node can run; the dispatcher
+    // additionally requires the module to be in use and the direct JIT profile
+    // to be selected.  The resolver is the family's statement of what it
+    // actually dispatches, so a binding names the executed implementation.
+    registry.set_selected_implementation_resolver(
+        [this] (const symmetrix::execution::ImplementationContext& context,
+                const symmetrix::execution::ImplementationBinding& planned) {
+            return dispatched_implementation_id(context.capability_key, planned);
+        });
+    return registry;
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::dispatched_implementation_id(
+    const std::string& capability_key,
+    const symmetrix::execution::ImplementationBinding& planned) const
+{
+    using symmetrix::execution::ImplementationTier;
+    // A module-backed node runs its module only while the path that owns the
+    // module is in use: the loader selects the module, the dispatch gate below
+    // decides whether it serves this evaluation, and the generic Kokkos
+    // implementation serves the node when it does not.
+    if (capability_key == "r0") {
+        if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
+            return "builtin_r0";
+        if (!use_generated_r0_dispatch())
+            return "generic_r0";
+        if (selected_r0_implementation == R0Implementation::builtin)
+            return "builtin_r0";
+        if (selected_r0_implementation == R0Implementation::device_module
+            || selected_r0_implementation == R0Implementation::host_plugin)
+            return "generated_r0";
+        return "generic_r0";
+    }
+    if (capability_key == "m0") {
+        if (!use_m0_module())
+            return "generic_m0";
+        if (selected_m0_implementation == M0Implementation::builtin)
+            return "builtin_m0";
+        if (selected_m0_implementation == M0Implementation::generic)
+            return "generic_m0";
+        return "generated_m0";
+    }
+    if (capability_key == "m1") {
+        constexpr bool host_execution = std::is_same_v<
+            typename Kokkos::DefaultExecutionSpace::memory_space,
+            Kokkos::HostSpace>;
+        int host_tile = 0;
+        if constexpr (host_execution)
+            host_tile = symmetrix::standard_m1::host_channel_tile();
+        bool metal_forward_available = false;
+#ifdef SYMMETRIX_ENABLE_METAL
+        if constexpr (std::is_same_v<Precision,float>)
+            metal_forward_available = !single_layer_readout && metal_m1_module
+                && A1.span_is_contiguous() && M1.span_is_contiguous()
+                && M1_weights.span_is_contiguous();
+#endif
+        return symmetrix::execution::m1_dispatched_implementation_id(
+            selected_m1_implementation == M1Implementation::device_module
+                || selected_m1_implementation == M1Implementation::host_plugin,
+            m1_polynomial_policy == M1PolynomialPolicy::recompute,
+            admits_m1_device_terms(),
+            symmetrix::execution::m1_standard_forward_available(
+                standard_m1_module_ready, host_execution, host_tile,
+                metal_forward_available));
+    }
+    // The generated R1 nodes run only through the direct JIT profile; without
+    // it the portable tier serves them, including the CUDA-scoped variants the
+    // portable tier tie-breaks to ahead of the generic implementation.
+    if (planned.tier == ImplementationTier::generated
+        && !use_factorized_direct_inference()) {
+        if (capability_key == "a1" && admits_batched_a1_blas())
+            return "blas_batched_a1";
+        if (capability_key == "h2" && admits_device_h2_stages())
+            return "device_h2_stages";
+        if (capability_key == "m1" && admits_m1_device_terms())
+            return "device_m1_terms";
+        return "generic_" + capability_key;
+    }
+    return planned.implementation_id;
+}
+
+template <typename Precision>
+symmetrix::execution::ArtifactReadiness
+MACEKokkos<Precision>::family_artifact_readiness() const
+{
+    using symmetrix::execution::ArtifactReadiness;
+    const bool host_ready = jit_host_plugin_ready();
+    const bool device_ready = jit_device_plugin_ready();
+    ArtifactReadiness readiness;
+    readiness.ready = host_ready || device_ready;
+    readiness.target = family_execution_target();
+    readiness.artifact_id = device_ready
+        ? jit_device_plugin_artifact_id() : jit_host_plugin_artifact_id();
+    readiness.generation_fingerprint = factorized_jit_contract_fingerprint();
+    readiness.semantic_fingerprint = factorized_model_semantic_fingerprint;
+    readiness.structure_fingerprint = factorized_model_structure_fingerprint;
+    readiness.reason = readiness.ready
+        ? "generated MH-0 artifact admitted"
+        : "no generated MH-0 artifact is admitted";
+    return readiness;
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::family_artifact_ready() const
+{
+    return jit_host_plugin_ready() || jit_device_plugin_ready();
+}
+
+template <typename Precision>
+symmetrix::execution::ArtifactReadiness
+MACEKokkos<Precision>::artifact_readiness_for(const std::string& target) const
+{
+    auto readiness = family_artifact_readiness();
+    readiness.target = target;
+    if (target == "host") {
+        const bool host_ready = jit_host_plugin_ready();
+        readiness.ready = host_ready;
+        readiness.artifact_id = host_ready
+            ? jit_host_plugin_artifact_id() : std::string();
+        readiness.reason = host_ready
+            ? "generated host artifact admitted"
+            : "no generated host artifact is admitted";
+        return readiness;
+    }
+    // A device target reports the artifact that target binds rather than a host
+    // one that happens to be ready alongside it.
+    const bool device_ready = target == family_execution_target()
+        && jit_device_plugin_ready();
+    readiness.ready = device_ready;
+    readiness.artifact_id = device_ready
+        ? jit_device_plugin_artifact_id() : std::string();
+    readiness.reason = device_ready
+        ? "generated device artifact admitted"
+        : "no generated device artifact is admitted on target '" + target + "'";
+    return readiness;
+}
+
+template <typename Precision>
+symmetrix::execution::ArtifactReadiness
+MACEKokkos<Precision>::load_family_artifact(
+    const symmetrix::execution::ArtifactRequest& request)
+{
+    const std::string target = request.target.empty()
+        ? family_execution_target() : request.target;
+    // An empty path is the interface's readiness query and must not reach a
+    // loader: the artifact loaders resolve an identity manifest beside the
+    // plugin, so an empty path would read the working directory instead.
+    if (!request.path.empty()) {
+        if (target == "host")
+            load_jit_host_plugin(request.path);
+        else
+            load_jit_device_plugin(request.path);
+    }
+    return artifact_readiness_for(target);
+}
+
+template <typename Precision>
+symmetrix::execution::FamilyDiagnostics
+MACEKokkos<Precision>::family_diagnostics() const
+{
+    using symmetrix::execution::FamilyDiagnostics;
+    FamilyDiagnostics diagnostics;
+    diagnostics.fallback_count = factorized_fallback_evaluation_count;
+    diagnostics.diagnostic = factorized_execution_strategy_name();
+    if (!direct_artifact_diagnostic_description.empty()) {
+        diagnostics.diagnostic += "; " + direct_artifact_diagnostic_code + ": "
+            + direct_artifact_diagnostic_description;
+    }
+#if defined(KOKKOS_ENABLE_HIP)
+    // The strided-batched A1 implementation is declared only on a CUDA target
+    // with the cuBLAS TPL, so on HIP this target keeps the generic Kokkos
+    // kernels and the route is unqualified here rather than silently claimed by
+    // the report.  A host target has no device BLAS route to qualify at all, so
+    // its diagnostic stays as it was.
+    diagnostics.diagnostic +=
+        "; the strided-batched A1 route, the per-output-element M1 route and"
+        " the fused H2 stages are unqualified on this target (CUDA only)";
+#endif
+    return diagnostics;
+}
+
+template <typename Precision>
+symmetrix::execution::ImplementationBindingReport
+MACEKokkos<Precision>::family_binding_report() const
+{
+    const auto capabilities = family_capabilities();
+    return symmetrix::execution::plan_program(compile_program(),
+        family_implementation_registry(), capabilities.target,
+        capabilities.precision, family_artifact_ready(),
+        family_artifact_readiness().artifact_id);
+}
+
+template <typename Precision>
+std::size_t MACEKokkos<Precision>::foundation_pipeline_fixed_table_bytes()
+    const
+{
+    std::size_t bytes = 0;
+    const auto add = [&bytes] (const char* name, const std::size_t elements,
+        const std::size_t element_bytes) {
+        bytes = checked_extent_sum(
+            "foundation pipeline fixed tables",
+            {bytes, checked_extent_product(name, {elements, element_bytes})});
+    };
+    add("foundation pipeline phi offsets", foundation_pipeline_phi_offsets.extent(0), sizeof(int));
+    add("foundation pipeline phi paths", foundation_pipeline_phi_paths.extent(0), sizeof(int));
+    add("foundation pipeline r1 term offsets", foundation_pipeline_r1_term_offsets.extent(0), sizeof(int));
+    add("foundation pipeline r1 term lm1", foundation_pipeline_r1_term_lm1.extent(0), sizeof(int));
+    add("foundation pipeline r1 term lm2", foundation_pipeline_r1_term_lm2.extent(0), sizeof(int));
+    add("foundation pipeline r1 term path", foundation_pipeline_r1_term_path.extent(0), sizeof(int));
+    add("foundation pipeline r1 term coefficients", foundation_pipeline_r1_term_coefficients.extent(0), sizeof(Precision));
+    add("foundation pipeline r0 basis coefficients", foundation_pipeline_r0_basis_coefficients.extent(0), sizeof(Precision));
+    add("foundation pipeline r1 coefficients", foundation_pipeline_r1_coefficients.extent(0), sizeof(Precision));
+    add("foundation pipeline m0 weights", foundation_pipeline_m0_weights.extent(0), sizeof(Precision));
+    add("foundation pipeline m1 weights", foundation_pipeline_m1_weights.extent(0), sizeof(Precision));
+    add("foundation pipeline readout m0", foundation_pipeline_readout_m0.extent(0), sizeof(Precision));
+    add("foundation pipeline readout m1", foundation_pipeline_readout_m1.extent(0), sizeof(Precision));
+    add("foundation pipeline readout hidden m0", foundation_pipeline_readout_hidden_m0.extent(0), sizeof(Precision));
+    add("foundation pipeline q", foundation_pipeline_q.extent(0), sizeof(Precision));
+    add("foundation pipeline q transpose", foundation_pipeline_q_trans.extent(0), sizeof(Precision));
+    add("foundation pipeline readout linear", foundation_pipeline_readout_linear.extent(0), sizeof(double));
+    add("foundation pipeline readout bias", foundation_pipeline_readout_bias.extent(0), sizeof(double));
+    add("foundation pipeline readout last", foundation_pipeline_readout_last.extent(0), sizeof(double));
+    return bytes;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::check_foundation_pipeline_plan_conflicts()
+{
+    if (use_y_only_direct_harmonics()
+        || single_layer_tiled_plan_active
+        || dual_layer_tiled_plan_active) {
+        // The id refresh_execution_plan_report would publish without the
+        // pipeline.
+        const char* plan = single_layer_tiled_plan_active
+            ? "mh0-single-layer-tiled-v1"
+            : dual_layer_tiled_plan_active
+            ? "mh0-dual-layer-tiled-v1"
+            : low_memory_policy == LowMemoryPolicy::speed
+            ? "mh0-direct-speed"
+            : "mh0-direct-capacity-y-only";
+        throw std::invalid_argument(foundation_pipeline_plan_refusal(plan));
+    }
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::reject_legacy_node_major_allocation() const
+{
+    if (direct_foundation_pipeline_enabled && foundation_pipeline_ready())
+        throw std::logic_error(
+            "Foundation pipeline evaluation must not allocate legacy node-major feature state.");
 }
 
 template <typename Precision>
@@ -3949,11 +5748,14 @@ void MACEKokkos<Precision>::set_edge_geometry_policy(std::string policy)
             "edge_geometry_policy must be 'cartesian-f64-v1' or "
             "'unit-f32-radius-f64-v1'.");
 
+    if (requested == edge_geometry_policy)
+        return;
+
     if (requested == EdgeGeometryPolicy::unit_f32_radius_f64) {
         if constexpr (!std::is_same_v<Precision,float>)
             throw std::invalid_argument(
                 "unit-f32-radius-f64-v1 requires float32 inference.");
-        if (!mace_admits_low_memory(streamed_edges))
+        if (!admits_low_memory(streamed_edges))
             throw std::invalid_argument(
                 "unit-f32-radius-f64-v1 requires direct execution.");
         if (!single_layer_readout
@@ -3970,8 +5772,6 @@ void MACEKokkos<Precision>::set_edge_geometry_policy(std::string policy)
             throw std::invalid_argument(
                 "unit-f32-radius-f64-v1 does not support observers or parameter gradients.");
     }
-    if (requested == edge_geometry_policy)
-        return;
     if (requested != EdgeGeometryPolicy::unit_f32_radius_f64
         && harmonic_storage_policy == HarmonicStoragePolicy::y_only_direct)
         apply_harmonic_storage_policy("retained");
@@ -3989,19 +5789,21 @@ void MACEKokkos<Precision>::set_edge_geometry_policy(std::string policy)
 }
 
 template <typename Precision>
-void MACEKokkos<Precision>::set_allow_fixed_workspace(const bool enabled)
+void MACEKokkos<Precision>::set_use_tiled_execution(const bool enabled)
 {
-    if (enabled == allow_fixed_workspace_)
+    if (enabled)
+        validate_model_capability(MACEModelCapability::fixed_workspace);
+    if (enabled == use_tiled_execution_)
         return;
     factorized_execution_space.fence("Change fixed-workspace opt-in");
     invalidate_factorized_prepared_graph();
-    allow_fixed_workspace_ = enabled;
+    use_tiled_execution_ = enabled;
 }
 
 template <typename Precision>
-bool MACEKokkos<Precision>::allow_fixed_workspace() const
+bool MACEKokkos<Precision>::use_tiled_execution() const
 {
-    return allow_fixed_workspace_;
+    return use_tiled_execution_;
 }
 
 template <typename Precision>
@@ -4021,7 +5823,7 @@ void MACEKokkos<Precision>::set_low_memory(const bool enabled)
         return;
     }
 
-    if (!mace_admits_low_memory(streamed_edges))
+    if (!admits_low_memory(streamed_edges))
         throw std::invalid_argument(
             "Low-memory execution requires direct execution.");
     if (!single_layer_readout
@@ -4034,7 +5836,9 @@ void MACEKokkos<Precision>::set_low_memory(const bool enabled)
     if (!m0_supports_low_memory())
         throw std::invalid_argument(
             "Low-memory execution requires a state-free M0 implementation.");
-    if (factorized_observer_enabled || execution_parameter_gradients_enabled)
+    if (execution_parameter_gradients_enabled
+        || (factorized_observer_enabled
+            && !direct_foundation_pipeline_enabled))
         throw std::invalid_argument(
             "Low-memory execution does not support observers or parameter gradients.");
 
@@ -4386,6 +6190,41 @@ std::size_t MACEKokkos<Precision>::compact_edge_geometry_bytes() const
         return 0;
     return sizeof(Precision)*execution_prepared_unit_direction.size()
         +sizeof(double)*execution_prepared_r.size();
+}
+
+template <typename Precision>
+std::map<std::string, std::size_t>
+MACEKokkos<Precision>::execution_prepared_graph_extents() const
+{
+    return {
+        {"edge_shifts", execution_prepared_edge_shifts.extent(0)},
+        {"reference_positions",
+            execution_prepared_reference_positions.extent(0)},
+        {"reference_xyz", execution_prepared_reference_xyz.extent(0)},
+        {"displacements", execution_prepared_displacements.extent(0)},
+        {"node_types", execution_prepared_node_types.extent(0)},
+        {"num_neigh", execution_prepared_num_neigh.extent(0)},
+        {"neigh_indices", execution_prepared_neigh_indices.extent(0)},
+        {"neigh_types", execution_prepared_neigh_types.extent(0)},
+        {"edge_receivers", execution_edge_receivers.extent(0)},
+        {"streamed_first_neigh", streamed_first_neigh.extent(0)},
+        {"neighbor_offsets", execution_prepared_neighbor_offsets.extent(0)},
+        {"r1_pair_types", execution_prepared_r1_pair_types.extent(0)},
+        {"r1_active", execution_prepared_r1_active.extent(0)},
+        {"r1_spline_intervals",
+            execution_prepared_r1_spline_intervals.extent(0)},
+        {"r1_local_coordinates",
+            execution_prepared_r1_local_coordinates.extent(0)},
+        {"edge_types", execution_prepared_edge_types.extent(0)},
+        {"r0_edge_types", execution_prepared_r0_edge_types.extent(0)},
+        {"neighbor_edges", execution_prepared_neighbor_edges.extent(0)},
+        {"direct_source_offsets", execution_direct_source_offsets.extent(0)},
+        {"direct_source_edges", execution_direct_source_edges.extent(0)},
+        {"active_neigh_indices",
+            foundation_pipeline_active_neigh_indices.extent(0)},
+        {"source_rows", foundation_pipeline_source_rows.extent(0)},
+        {"source_row_edges", foundation_pipeline_source_row_edges.extent(0)},
+    };
 }
 
 template <typename Precision>
@@ -4805,6 +6644,44 @@ int MACEKokkos<Precision>::resolve_execution_persistent_blocks(
 }
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+namespace {
+
+// The diagnostic stage name each R1 plugin launch site reports, mapped to the
+// stage whose own kernel the grid is resolved from.
+bool r1_launch_stage_for(
+    const std::string_view stage,
+    symmetrix::execution::R1LaunchStage& result)
+{
+    using symmetrix::execution::R1LaunchStage;
+    if (stage == "r1_forward") {
+        result = R1LaunchStage::forward;
+        return true;
+    }
+    if (stage == "r1_reverse") {
+        result = R1LaunchStage::coordinate_reverse;
+        return true;
+    }
+    if (stage == "r1_tiled_forward") {
+        result = R1LaunchStage::tiled_forward;
+        return true;
+    }
+    if (stage == "r1_tiled_reverse") {
+        result = R1LaunchStage::tiled_reverse;
+        return true;
+    }
+    if (stage == "r1_projected_forward") {
+        result = R1LaunchStage::projected_forward;
+        return true;
+    }
+    if (stage == "r1_projected_reverse") {
+        result = R1LaunchStage::projected_reverse;
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 template <typename Precision>
 int MACEKokkos<Precision>::resolve_jit_device_plugin_persistent_blocks(
     const JitDevicePlugin& plugin,
@@ -4833,38 +6710,61 @@ int MACEKokkos<Precision>::resolve_jit_device_plugin_persistent_blocks(
             diagnostic.calibration_candidates.begin(),
             diagnostic.calibration_candidates.end()),
         diagnostic.calibration_candidates.end());
-    int active_blocks = default_blocks;
-    diagnostic.selection_source = kernel_launch_policy
-            == KernelLaunchPolicy::static_profile
-        ? "static" : "resource_default";
-    const auto override = jit_device_plugin_launch_overrides.find(
-        std::string(stage));
-    if (kernel_launch_policy == KernelLaunchPolicy::automatic
-        && override != jit_device_plugin_launch_overrides.end()) {
-        const int lower = std::max(1, default_blocks/2);
-        const int upper = std::min(32, default_blocks*2);
-        if (override->second != lower && override->second != default_blocks
-            && override->second != upper)
-            throw std::invalid_argument(
-                "Execution device plugin override is incompatible with its descriptor.");
-        active_blocks = override->second;
-        diagnostic.selection_source = "calibrated";
-    } else if (kernel_launch_policy == KernelLaunchPolicy::static_profile
-        && override != jit_device_plugin_launch_overrides.end()) {
-        diagnostic.rejection_reason = "static policy ignores calibration override";
-    }
-    if (active_blocks <= 0 || environment.multiprocessor_count <= 0)
+    if (environment.multiprocessor_count <= 0)
         throw std::runtime_error(
             "Execution device plugin contains an invalid persistent launch default.");
-    std::size_t total = static_cast<std::size_t>(active_blocks)
-        *static_cast<std::size_t>(environment.multiprocessor_count);
+    const bool static_policy =
+        kernel_launch_policy == KernelLaunchPolicy::static_profile;
+    int override_blocks = 0;
+    const auto override = jit_device_plugin_launch_overrides.find(
+        std::string(stage));
+    if (override != jit_device_plugin_launch_overrides.end()) {
+        if (static_policy) {
+            diagnostic.rejection_reason = "static policy ignores calibration override";
+        } else {
+            const int lower = std::max(1, default_blocks/2);
+            const int upper = std::min(32, default_blocks*2);
+            if (override->second != lower
+                && override->second != default_blocks
+                && override->second != upper)
+                throw std::invalid_argument(
+                    "Execution device plugin override is incompatible with its descriptor.");
+            override_blocks = override->second;
+        }
+    }
+    // The profile's contract grid: its blocks per SM over the SM count, capped
+    // by the work. It is what the static policy launches and what the
+    // diagnostic falls back to.
+    std::size_t static_blocks_exact = static_cast<std::size_t>(default_blocks)
+        * static_cast<std::size_t>(environment.multiprocessor_count);
     if (work_items > 0)
-        total = std::min(total, work_items);
-    if (total > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        static_blocks_exact = std::min(static_blocks_exact, work_items);
+    if (static_blocks_exact
+        > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         throw std::overflow_error(
             "Execution device plugin grid exceeds INT_MAX blocks.");
-    diagnostic.active_blocks_per_compute_unit = active_blocks;
-    diagnostic.persistent_blocks = static_cast<int>(std::max<std::size_t>(1, total));
+    symmetrix::execution::R1LaunchStage launch_stage;
+    if (!r1_launch_stage_for(stage, launch_stage))
+        throw std::invalid_argument(
+            "Execution device plugin stage is not an R1 launch stage.");
+    const auto resolution = plugin.resolve_r1_launch_grid(
+        launch_stage, static_cast<std::int64_t>(work_items),
+        static_cast<std::int32_t>(static_blocks_exact),
+        environment.multiprocessor_count, override_blocks, static_policy);
+    if (resolution.blocks <= 0)
+        throw std::runtime_error(
+            "Execution device plugin contains an invalid persistent launch default.");
+    diagnostic.selection_source = resolution.selection_source;
+    if (resolution.rejection_reason[0] != '\0')
+        diagnostic.rejection_reason = resolution.rejection_reason;
+    diagnostic.resident_blocks_per_compute_unit =
+        resolution.resident_blocks_per_sm;
+    diagnostic.wave_utilization = resolution.wave_utilization;
+    diagnostic.active_blocks_per_compute_unit =
+        resolution.resident_blocks_per_sm > 0
+        ? resolution.resident_blocks_per_sm
+        : (override_blocks > 0 ? override_blocks : default_blocks);
+    diagnostic.persistent_blocks = std::max(1, resolution.blocks);
     kernel_launch_profile_diagnostic_records[diagnostic.stage] = diagnostic;
     return diagnostic.persistent_blocks;
 }
@@ -4909,10 +6809,6 @@ std::string MACEKokkos<Precision>::factorized_source_strategy_name() const
     switch (factorized_source_strategy) {
     case FactorizedSourceStrategy::serial_reference:
         return "serial_reference";
-    case FactorizedSourceStrategy::team_cached:
-        return "team_cached";
-    case FactorizedSourceStrategy::tiled_coupling:
-        return "tiled_coupling";
     case FactorizedSourceStrategy::jit_plugin:
         return "jit_plugin";
     }
@@ -4924,57 +6820,27 @@ std::string MACEKokkos<Precision>::factorized_execution_strategy_name() const
 {
     if (factorized_source_strategy == FactorizedSourceStrategy::jit_plugin) {
         if (use_factorized_direct_inference())
-            return use_factorized_direct_jit_reverse()
-                ? "direct_jit_reverse" : "direct_runtime";
-        if (factorized_tiled_ready)
-            return "tiled_coupling";
-        return "team_cached";
+            return "direct_jit_reverse";
+        return factorized_tiled_ready
+            ? "compiled_tiled" : "compiled_chunked";
     }
     return factorized_source_strategy_name();
-}
-
-template <typename Precision>
-std::string MACEKokkos<Precision>::factorized_direct_forward_executor_name() const
-{
-    switch (factorized_direct_forward_executor) {
-    case FactorizedDirectForwardExecutor::automatic:
-        return "automatic";
-    case FactorizedDirectForwardExecutor::runtime:
-        return "runtime";
-    case FactorizedDirectForwardExecutor::jit_all:
-        return "jit_all";
-    }
-    throw std::logic_error("Invalid Execution R1 direct forward executor.");
 }
 
 template <typename Precision>
 std::string MACEKokkos<Precision>::factorized_selected_direct_forward_executor_name()
     const
 {
-    if (!use_factorized_direct_jit_forward())
-        return "runtime";
-    return "jit_all";
-}
-
-template <typename Precision>
-std::string MACEKokkos<Precision>::factorized_direct_reverse_executor_name() const
-{
-    switch (factorized_direct_reverse_executor) {
-    case FactorizedDirectReverseExecutor::automatic:
-        return "automatic";
-    case FactorizedDirectReverseExecutor::runtime:
-        return "runtime";
-    case FactorizedDirectReverseExecutor::jit:
-        return "jit";
-    }
-    throw std::logic_error("Invalid Execution R1 direct reverse executor.");
+    return use_factorized_direct_inference() ? "jit_all" : "runtime";
 }
 
 template <typename Precision>
 std::string MACEKokkos<Precision>::factorized_selected_direct_reverse_executor_name()
     const
 {
-    return use_factorized_direct_jit_reverse() ? "jit" : "runtime";
+    if (factorized_jit_prepared_r1_reverse_launch_count > 0)
+        return "jit_r1_prepared_v3";
+    return use_factorized_direct_inference() ? "jit" : "runtime";
 }
 
 template <typename Precision>
@@ -4998,6 +6864,8 @@ std::string MACEKokkos<Precision>::standard_r0_executor_name() const
 template <typename Precision>
 std::string MACEKokkos<Precision>::standard_r0_selected_executor_name() const
 {
+    if (standard_r0_segmented_forward_active)
+        return "v2_segmented";
     if (standard_r0_module_active) {
         switch (standard_r0_executor) {
         case StandardR0Executor::v2_edge16:
@@ -5015,6 +6883,12 @@ std::string MACEKokkos<Precision>::standard_r0_selected_executor_name() const
         }
     }
     return "v1";
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::direct_foundation_requested() const
+{
+    return direct_foundation_enabled;
 }
 
 template <typename Precision>
@@ -5047,18 +6921,34 @@ bool MACEKokkos<Precision>::use_standard_m0_module() const
 template <typename Precision>
 bool MACEKokkos<Precision>::use_r0_module() const
 {
-    return (streamed_edges == MACEStreamedEdgesMode::generic
-            || mace_uses_prepared_execution(streamed_edges))
+    return uses_prepared_execution(streamed_edges)
         && selected_r0_implementation != R0Implementation::generic
         && !factorized_observer_enabled
         && !execution_parameter_gradients_enabled;
 }
 
 template <typename Precision>
+bool MACEKokkos<Precision>::use_r0_comparison_dispatch() const
+{
+    const bool module_scope = uses_prepared_execution(streamed_edges)
+        && (single_layer_readout
+            || factorized_source_strategy
+                == FactorizedSourceStrategy::jit_plugin);
+    return module_scope && use_r0_module()
+        && standard_r0_executor != StandardR0Executor::v1;
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::use_generated_r0_dispatch() const
+{
+    return use_r0_comparison_dispatch() && !single_layer_tiled_plan_active
+        && !dual_layer_tiled_plan_active;
+}
+
+template <typename Precision>
 bool MACEKokkos<Precision>::use_m0_module() const
 {
-    return (streamed_edges == MACEStreamedEdgesMode::generic
-            || mace_uses_prepared_execution(streamed_edges))
+    return uses_prepared_execution(streamed_edges)
         && selected_m0_implementation != M0Implementation::generic
         && standard_m0_executor != StandardM0Executor::runtime
         && !factorized_observer_enabled
@@ -5068,11 +6958,12 @@ bool MACEKokkos<Precision>::use_m0_module() const
 template <typename Precision>
 bool MACEKokkos<Precision>::r0_supports_low_memory() const
 {
-    if (!use_r0_module())
+    if (!use_r0_comparison_dispatch())
         return false;
     if (selected_r0_implementation == R0Implementation::builtin)
-        return standard_r0_module_ready
-            && standard_r0_executor != StandardR0Executor::v1;
+        return standard_r0_module_ready;
+    if (selected_r0_implementation == R0Implementation::host_plugin)
+        return r0_host_plugin_ready();
     return selected_r0_implementation == R0Implementation::device_module
         && r0_device_module_ready();
 }
@@ -5093,6 +6984,14 @@ bool MACEKokkos<Precision>::m0_supports_low_memory() const
 template <typename Precision>
 std::string MACEKokkos<Precision>::r0_implementation_name() const
 {
+    if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
+        return "builtin";
+    return use_generated_r0_dispatch() ? "generated" : "generic";
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::r0_loader_implementation_name() const
+{
     switch (selected_r0_implementation) {
     case R0Implementation::generic:
         return "generic";
@@ -5100,8 +6999,83 @@ std::string MACEKokkos<Precision>::r0_implementation_name() const
         return "builtin";
     case R0Implementation::device_module:
         return "device_module";
+    case R0Implementation::host_plugin:
+        return "host_plugin";
     }
     throw std::logic_error("Invalid R0 implementation.");
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::r0_backend_name() const
+{
+#if defined(KOKKOS_ENABLE_CUDA)
+    return "cuda";
+#elif defined(KOKKOS_ENABLE_HIP)
+    return "hip";
+#else
+    return "host";
+#endif
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::r0_artifact_origin_name() const
+{
+    return use_generated_r0_dispatch()
+        ? selected_r0_artifact_origin : std::string{};
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::r0_schedule_name() const
+{
+    if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
+        return "frozen";
+    if (!use_generated_r0_dispatch())
+        return "generic";
+    switch (selected_r0_implementation) {
+    case R0Implementation::generic:
+        return "generic";
+    case R0Implementation::builtin:
+        return "frozen";
+    case R0Implementation::device_module:
+        return r0_device_module_schedule;
+    case R0Implementation::host_plugin:
+        return "host-owner";
+    }
+    throw std::logic_error("Invalid R0 implementation.");
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::r0_profile_name() const
+{
+    if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
+        return "fixed-weight-coordinate";
+    if (!use_generated_r0_dispatch())
+        return "generic";
+    switch (selected_r0_implementation) {
+    case R0Implementation::generic:
+        return "generic";
+    case R0Implementation::builtin:
+        return "fixed-weight-coordinate";
+    case R0Implementation::device_module:
+        return "persistent-"
+            +std::to_string(r0_device_persistent_blocks_per_compute_unit);
+    case R0Implementation::host_plugin:
+        return "owner-batched";
+    }
+    throw std::logic_error("Invalid R0 implementation.");
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::set_r0_artifact_origin(std::string origin)
+{
+    if (selected_r0_implementation != R0Implementation::device_module
+        && selected_r0_implementation != R0Implementation::host_plugin)
+        throw std::logic_error(
+            "R0 artifact origin requires a loaded generated artifact.");
+    if (origin != "prebuilt" && origin != "cache" && origin != "runtime")
+        throw std::invalid_argument(
+            "R0 artifact origin must be prebuilt, cache, or runtime.");
+    selected_r0_artifact_origin = std::move(origin);
 }
 
 template <typename Precision>
@@ -5123,10 +7097,14 @@ std::string MACEKokkos<Precision>::m0_implementation_name() const
 template <typename Precision>
 std::string MACEKokkos<Precision>::r0_selected_module_id() const
 {
+    if (!use_generated_r0_dispatch())
+        return {};
     if (selected_r0_implementation == R0Implementation::builtin)
         return standard_r0_module_id();
     if (selected_r0_implementation == R0Implementation::device_module)
         return r0_device_module_artifact_id();
+    if (selected_r0_implementation == R0Implementation::host_plugin)
+        return r0_host_plugin_artifact_id();
     return {};
 }
 
@@ -5145,9 +7123,10 @@ std::string MACEKokkos<Precision>::m0_selected_module_id() const
 template <typename Precision>
 bool MACEKokkos<Precision>::factorized_direct_profile_requested() const
 {
-    return mace_uses_direct_execution(streamed_edges)
+    return uses_direct_execution(streamed_edges)
         && factorized_source_strategy == FactorizedSourceStrategy::jit_plugin
         && (jit_host_plugin_ready() || jit_device_plugin_ready())
+        && !first_interaction_residual && !h1_affine_pre_linear_up()
         && !factorized_observer_enabled
         && !execution_parameter_gradients_enabled;
 }
@@ -5156,24 +7135,6 @@ template <typename Precision>
 bool MACEKokkos<Precision>::use_factorized_direct_inference() const
 {
     return factorized_direct_profile_requested();
-}
-
-template <typename Precision>
-bool MACEKokkos<Precision>::use_factorized_direct_jit_forward() const
-{
-    return use_factorized_direct_inference()
-        && (jit_host_plugin_ready() || jit_device_plugin_ready())
-        && factorized_direct_forward_executor
-            != FactorizedDirectForwardExecutor::runtime;
-}
-
-template <typename Precision>
-bool MACEKokkos<Precision>::use_factorized_direct_jit_reverse() const
-{
-    return use_factorized_direct_inference()
-        && (jit_host_plugin_ready() || jit_device_plugin_ready())
-        && factorized_direct_reverse_executor
-            != FactorizedDirectReverseExecutor::runtime;
 }
 
 template <typename Precision>
@@ -5360,13 +7321,6 @@ std::size_t MACEKokkos<Precision>::factorized_reverse_coupling_workspace_bytes()
 }
 
 template <typename Precision>
-std::size_t MACEKokkos<Precision>::a1_blas_flatten_workspace_bytes() const
-{
-    return (A1_blas_flatten_input.span()+A1_blas_flatten_output.span())
-        * sizeof(Precision);
-}
-
-template <typename Precision>
 std::size_t MACEKokkos<Precision>::factorized_custom_blas_launch_count() const
 {
     return factorized_blas_context == nullptr
@@ -5378,6 +7332,45 @@ std::size_t MACEKokkos<Precision>::factorized_blas_stream_bind_count() const
 {
     return factorized_blas_context == nullptr
         ? 0 : factorized_blas_context->stream_bind_count;
+}
+
+template <typename Precision>
+std::size_t
+MACEKokkos<Precision>::factorized_cuda_small_gemm_planned_descriptor_count() const
+{
+    return factorized_blas_context == nullptr
+        ? 0 : factorized_blas_context->cuda_small_gemm_planned_descriptor_count;
+}
+
+template <typename Precision>
+std::size_t
+MACEKokkos<Precision>::factorized_cuda_small_gemm_custom_launch_count() const
+{
+    return factorized_blas_context == nullptr
+        ? 0 : factorized_blas_context->cuda_small_gemm_custom_launch_count;
+}
+
+template <typename Precision>
+std::size_t MACEKokkos<Precision>::
+factorized_cuda_small_gemm_cublas_fallback_descriptor_count() const
+{
+    return factorized_blas_context == nullptr ? 0
+        : factorized_blas_context->cuda_small_gemm_cublas_fallback_descriptor_count;
+}
+
+template <typename Precision>
+std::size_t
+MACEKokkos<Precision>::factorized_cuda_small_gemm_cublas_fallback_call_count() const
+{
+    return factorized_blas_context == nullptr ? 0
+        : factorized_blas_context->cuda_small_gemm_cublas_fallback_call_count;
+}
+
+template <typename Precision>
+std::string MACEKokkos<Precision>::factorized_cuda_small_gemm_backend() const
+{
+    return factorized_blas_context == nullptr
+        ? "unselected" : factorized_blas_context->last_cuda_small_gemm_backend;
 }
 
 template <typename Precision>
@@ -5399,6 +7392,25 @@ MACEKokkos<Precision>::estimate_factorized_factorized_core_workspace_bytes() con
     return estimate_factorized_state_workspace_bytes(
         factorized_chunk_size, execution_schedule_num_feature_nodes)
         +radial_bytes+factorized_schedule_bytes;
+}
+
+template <typename Precision>
+std::size_t MACEKokkos<Precision>::factorized_prepared_r1_metadata_bytes() const
+{
+    return sizeof(int)*(execution_prepared_r1_pair_types.size()
+        +execution_prepared_r1_active.size()
+        +execution_prepared_r1_spline_intervals.size())
+        +sizeof(Precision)*execution_prepared_r1_local_coordinates.size();
+}
+
+template <typename Precision>
+std::size_t MACEKokkos<Precision>::
+factorized_prepared_r1_metadata_capacity_bytes() const
+{
+    return sizeof(int)*(execution_prepared_r1_pair_types_storage.size()
+        +execution_prepared_r1_active_storage.size()
+        +execution_prepared_r1_spline_intervals_storage.size())
+        +sizeof(Precision)*execution_prepared_r1_local_coordinates_storage.size();
 }
 
 template <typename Precision>
@@ -5832,20 +7844,40 @@ void MACEKokkos<Precision>::set_factorized_observer(
     const bool enabled,
     const std::size_t max_bytes)
 {
+    // The staged foundation route serves the observer from the cursor's
+    // retained fields, so the whole-module geometry and profile admission
+    // below does not apply: compact edge geometry is the staged route's own
+    // contract, and its effective policy is full retention while the observer
+    // is on (adjoint reuse is not admitted).
+    const bool staged = direct_foundation_pipeline_enabled;
+    // Staged MACELES serves the foundation bundle from the evaluator, not
+    // the cursor whose retained fields the observer copies, so the setter
+    // would leave the observer enabled and inert. Refuse by name instead.
+    if (staged && enabled && has_les_section)
+        throw std::invalid_argument(
+            "Foundation pipeline evaluation does not support observers on the "
+            "MACELES route.");
+    // The staged route reuses unpinned by default; an explicit reuse pin is
+    // the caller's request and is refused rather than silently overridden.
+    if (staged && enabled && mh0_state_policy_pinned
+        && mh0_state_policy == MH0StatePolicy::reuse_adjoints)
+        throw std::invalid_argument(
+            "MH-0 adjoint reuse is pinned; the factorized observer requires "
+            "full-retention-v1.");
     if (enabled && max_bytes == 0)
         throw std::invalid_argument("Execution R1 observer byte limit must be positive.");
-    if (enabled && !mace_uses_direct_execution(streamed_edges))
+    if (!staged && enabled && !uses_direct_execution(streamed_edges))
         throw std::invalid_argument(
             "Execution R1 observation requires "
             "streamed_edges='direct'.");
-    if (enabled && !low_memory_request
+    if (!staged && enabled && !low_memory_request
         && low_memory_policy == LowMemoryPolicy::speed
         && (use_mh0_adjoint_reuse()
             || edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64)) {
         apply_low_memory_policy(LowMemoryPolicy::speed);
         low_memory_policy = LowMemoryPolicy::speed;
     }
-    if (enabled
+    if (!staged && enabled
         && edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64)
         throw std::invalid_argument(
             "Compact edge geometry does not support the factorized observer.");
@@ -5870,13 +7902,17 @@ void MACEKokkos<Precision>::set_factorized_observer(
     std::vector<double>().swap(factorized_observer_directed_force_before);
     std::vector<double>().swap(standard_r0_observer_directed_force_delta);
     std::vector<double>().swap(standard_r0_observer_directed_force_before);
-    if (profile_changed) {
-        factorized_schedule_dirty = true;
-        invalidate_factorized_prepared_graph();
+    std::vector<FoundationObserverField>().swap(
+        foundation_pipeline_observer_fields);
+    if (!staged) {
+        if (profile_changed) {
+            factorized_schedule_dirty = true;
+            invalidate_factorized_prepared_graph();
+        }
+        plan_factorized_reverse_cache();
+        if (use_factorized_direct_inference())
+            release_factorized_stateful_workspace();
     }
-    plan_factorized_reverse_cache();
-    if (use_factorized_direct_inference())
-        release_factorized_stateful_workspace();
 }
 
 template <typename Precision>
@@ -5884,6 +7920,27 @@ void MACEKokkos<Precision>::set_execution_parameter_gradients(
     const bool enabled,
     const std::size_t max_bytes)
 {
+    // The staged foundation route serves the H0 and A0 groups from a host
+    // replay over the walk's retained slabs, so the whole-module geometry
+    // and profile admission below does not apply: compact edge geometry is
+    // the staged route's own contract, and its effective policy is full
+    // retention while gradients are on (adjoint reuse is not admitted).
+    const bool staged = direct_foundation_pipeline_enabled;
+    // Staged MACELES serves the foundation bundle from the evaluator, not
+    // the cursor whose retained slabs the gradient replay reads; accepting
+    // the setter there would leave gradients enabled and inert. Refuse by
+    // name instead.
+    if (staged && enabled && has_les_section)
+        throw std::invalid_argument(
+            "Foundation pipeline evaluation does not support parameter "
+            "gradients on the MACELES route.");
+    // The staged route reuses unpinned by default; an explicit reuse pin is
+    // the caller's request and is refused rather than silently overridden.
+    if (staged && enabled && mh0_state_policy_pinned
+        && mh0_state_policy == MH0StatePolicy::reuse_adjoints)
+        throw std::invalid_argument(
+            "MH-0 adjoint reuse is pinned; execution parameter gradients "
+            "require full-retention-v1.");
     if (!enabled) {
         const bool profile_changed = execution_parameter_gradients_enabled;
         execution_parameter_gradients_enabled = false;
@@ -5897,31 +7954,38 @@ void MACEKokkos<Precision>::set_execution_parameter_gradients(
         execution_parameter_gradients_r0_workers = 0;
         std::vector<ExecutionParameterGradientGroup>().swap(
             execution_parameter_gradient_groups);
-        if (profile_changed) {
-            factorized_schedule_dirty = true;
-            invalidate_factorized_prepared_graph();
+        if (!staged) {
+            if (profile_changed) {
+                factorized_schedule_dirty = true;
+                invalidate_factorized_prepared_graph();
+            }
+            plan_factorized_reverse_cache();
+            if (use_factorized_direct_inference())
+                release_factorized_stateful_workspace();
         }
-        plan_factorized_reverse_cache();
-        if (use_factorized_direct_inference())
-            release_factorized_stateful_workspace();
         return;
     }
     if (max_bytes == 0)
         throw std::invalid_argument(
             "Execution parameter-gradient byte limit must be positive.");
-    if (!low_memory_request && low_memory_policy == LowMemoryPolicy::speed
-        && (use_mh0_adjoint_reuse()
-            || edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64)) {
-        apply_low_memory_policy(LowMemoryPolicy::speed);
-        low_memory_policy = LowMemoryPolicy::speed;
+    if (!staged) {
+        if (!low_memory_request
+            && low_memory_policy == LowMemoryPolicy::speed
+            && (use_mh0_adjoint_reuse()
+                || edge_geometry_policy
+                    == EdgeGeometryPolicy::unit_f32_radius_f64)) {
+            apply_low_memory_policy(LowMemoryPolicy::speed);
+            low_memory_policy = LowMemoryPolicy::speed;
+        }
+        if (!uses_direct_execution(streamed_edges))
+            throw std::invalid_argument(
+                "Execution parameter gradients require "
+                "streamed_edges='direct'.");
+        if (edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64)
+            throw std::invalid_argument(
+                "Compact edge geometry does not support parameter "
+                "gradients.");
     }
-    if (!mace_uses_direct_execution(streamed_edges))
-        throw std::invalid_argument(
-            "Execution parameter gradients require "
-            "streamed_edges='direct'.");
-    if (edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64)
-        throw std::invalid_argument(
-            "Compact edge geometry does not support parameter gradients.");
     if (first_interaction_residual)
         throw std::invalid_argument(
             "Execution parameter gradients do not yet support residual-first MACE models.");
@@ -5966,11 +8030,25 @@ void MACEKokkos<Precision>::set_execution_parameter_gradients(
                 {static_cast<std::size_t>(shapes[layer].first),
                  static_cast<std::size_t>(shapes[layer].second)});
     };
+    // The staged route replays over the retained slabs of the foundation
+    // walk and chains through the same table fold whole-module's compact
+    // network groups differentiate, so it serves that group list minus
+    // the two density-network families below.
+    // The R1 network and the A1 weights belong to the second interaction:
+    // a single-layer staged model serves its R0 group from the first
+    // interaction's replay while whole-module refuses such a model
+    // outright (its unconditional R1 add throws).
     add_compact_network("R0");
-    add_compact_network("R1");
-    if (compact_radial_model->has_A0())
+    if (!staged || compact_radial_model->has_R1())
+        add_compact_network("R1");
+    // The staged replay does not chain the compact density networks, and
+    // whole-module computes their groups from the density adjoints
+    // (compute_execution_density_parameter_gradients), so the staged
+    // route refuses both families by name instead of publishing
+    // registration-time zeros under a served name.
+    if (!staged && compact_radial_model->has_A0())
         add_compact_network("A0");
-    if (compact_radial_model->has_A1())
+    if (!staged && compact_radial_model->has_A1())
         add_compact_network("A1");
 
     const std::size_t species = atomic_numbers_host.size();
@@ -6006,11 +8084,12 @@ void MACEKokkos<Precision>::set_execution_parameter_gradients(
              static_cast<std::size_t>(num_channels)});
     }
 
-    for (int l=0; l<=l_max; ++l)
-        add_group(
-            "A1_weights.l"+std::to_string(l),
-            "path_input_channel,output_channel",
-            {A1_weights(l).extent(0), A1_weights(l).extent(1)});
+    if (!staged || compact_radial_model->has_R1())
+        for (int l=0; l<=l_max; ++l)
+            add_group(
+                "A1_weights.l"+std::to_string(l),
+                "path_input_channel,output_channel",
+                {A1_weights(l).extent(0), A1_weights(l).extent(1)});
 
     const bool profile_changed = !execution_parameter_gradients_enabled;
     execution_parameter_gradients_enabled = true;
@@ -6019,11 +8098,24 @@ void MACEKokkos<Precision>::set_execution_parameter_gradients(
     execution_parameter_gradients_result_bytes = result_bytes;
     execution_parameter_gradients_workspace_bytes = result_bytes;
     execution_parameter_gradient_groups = std::move(groups);
-    if (profile_changed) {
-        factorized_schedule_dirty = true;
-        invalidate_factorized_prepared_graph();
+    if (!staged) {
+        if (profile_changed) {
+            factorized_schedule_dirty = true;
+            invalidate_factorized_prepared_graph();
+        }
+        plan_factorized_reverse_cache();
     }
-    plan_factorized_reverse_cache();
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::set_execution_parameter_gradient_replay(
+    const std::string& mode)
+{
+    if (mode != "host" && mode != "kokkos")
+        throw std::invalid_argument(
+            "execution parameter gradient replay must be 'host' or "
+            "'kokkos'; got '"+mode+"'");
+    execution_parameter_gradient_replay = mode;
 }
 
 template <typename Precision>
@@ -6047,7 +8139,7 @@ void MACEKokkos<Precision>::begin_execution_parameter_gradients()
 {
     if (!execution_parameter_gradients_enabled)
         return;
-    if (!mace_uses_direct_execution(streamed_edges))
+    if (!uses_direct_execution(streamed_edges))
         throw std::invalid_argument(
             "Execution parameter gradients require "
             "streamed_edges='direct'.");
@@ -6070,12 +8162,24 @@ void MACEKokkos<Precision>::admit_execution_parameter_gradient_scratch(
     if (scratch_bytes
         > execution_parameter_gradients_max_bytes
             -execution_parameter_gradients_result_bytes)
-        throw std::length_error(
+    {
+        std::string message =
             "Execution parameter gradients require "
             +std::to_string(
                 execution_parameter_gradients_result_bytes+scratch_bytes)
             +" host bytes, exceeding the configured limit of "
-            +std::to_string(execution_parameter_gradients_max_bytes)+".");
+            +std::to_string(execution_parameter_gradients_max_bytes)+".";
+        // The staged host replay is the default and mirrors every slab;
+        // name the memory-bounded mode whose admission a refused caller
+        // can select. The other replay (the whole-module worker path)
+        // ignores this mode, so it keeps the plain message.
+        if (execution_parameter_gradient_replay == "host"
+            && direct_foundation_pipeline_enabled)
+            message +=
+                " The kokkos replay mode bounds host bytes; select it with "
+                "set_execution_parameter_gradient_replay(\"kokkos\").";
+        throw std::length_error(message);
+    }
     execution_parameter_gradients_workspace_bytes = std::max(
         execution_parameter_gradients_workspace_bytes,
         execution_parameter_gradients_result_bytes+scratch_bytes);
@@ -6086,7 +8190,10 @@ void MACEKokkos<Precision>::begin_factorized_observation(
     const int num_nodes,
     const int num_edges)
 {
-    if (!factorized_observer_enabled)
+    // The staged foundation walk is observed from the cursor's retained
+    // fields; the whole-module observer's schedule and storage are not
+    // prepared on that route.
+    if (!factorized_observer_enabled || direct_foundation_pipeline_enabled)
         return;
     if (num_nodes < 0 || num_edges < 0)
         throw std::invalid_argument("Execution R1 observer extents must be nonnegative.");
@@ -6401,3 +8508,11 @@ void MACEKokkos<Precision>::finish_standard_r0_reverse_observation()
 
 template class MACEKokkos<float>;
 template class MACEKokkos<double>;
+
+// The family-adapter conformance gate: this translation unit instantiates the
+// evaluator, so a missing or mistyped interface member fails the library build
+// here rather than at a consumer.
+static_assert(symmetrix::execution::FamilyEvaluator<MACEKokkos<float>>);
+static_assert(symmetrix::execution::FamilyEvaluator<MACEKokkos<double>>);
+static_assert(symmetrix::execution::TieredFamilyEvaluator<MACEKokkos<float>>);
+static_assert(symmetrix::execution::TieredFamilyEvaluator<MACEKokkos<double>>);

@@ -1,19 +1,282 @@
-# JIT and Artifacts
+# JIT and Generated Operator Artifacts
+
+M0, M1, R0, and Execution R1 use one build-safe generation pipeline. Build-time
+precompilation and runtime JIT/RTC are adapters over the same normalization,
+semantic lowering, source renderer, metadata builder, and identity functions.
+There is no prebuilt-only numerical implementation. An installed artifact and
+a runtime-generated artifact made from the same explicit inputs have identical
+source, metadata, and `artifact_id`; origin is deliberately not part of the
+identity.
+
+The canonical identity is `symmetrix.generated-operator-identity/1`. Every
+operator includes its generation revision, precision, backend, exact target,
+architecture dimensions, schedule, and structure/contract fingerprints as
+applicable. R0 additionally binds the compatibility and schedule revisions,
+channel count, angular cutoff, derived harmonic count, and unity-versus-weighted
+edge mode. The catalog repeats the exact identity and adds only physical
+packaging information: binary format, package-relative path, SHA-256, ABI,
+capabilities, and compiler/source provenance. Changing any identity field
+produces a different artifact ID and a mismatched artifact is rejected before
+execution.
+
+## MACE-MH-1 composition boundary
+
+Current JIT generation 20 (`JIT_GENERATION_VERSION = 20`,
+`required_jit_generation_version = 20`) projects every admitted MH-1 product
+layer onto the same canonical M0 contract used by ordinary MACE, except that
+the final scalar layer uses canonical M1. The projected module has type count
+one and receives an explicit zero-filled type-index view; physical element
+indices never address its agnostic coefficient table. Coefficient order,
+logical output-component groups, forward contraction, and reverse contraction
+belong to that common module. Density normalization, gates, conditioned
+interaction/message work, product output linear, skip, readout, tensor
+product, and the rest of nonlinear reverse remain in the model-specific MH-1
+plugin.
+
+The two artifact classes resolve independently. Each product layer reports its
+own `prebuilt`, `cache`, or `runtime` origin, identity, schedule, target, and
+hash. The surrounding MH-1 plugin reports a separate origin. An exact installed
+M0/M1 binary can therefore be shared by ordinary MACE and MH-1, but a prebuilt
+product module never makes the full nonlinear plugin prebuilt. An unmatched
+product contract follows the normal cache/runtime path.
+
+Current device product modules use common operator ABI v3 and production
+schedule `chunk32`. The experimental `tiled128x4-v1` schedule is disabled and
+unqualified. The nonlinear device module uses version 5 and launch plan version
+7 (`MH1_LAUNCH_PLAN_VERSION = 7`); the current host plugin ABI is v7;
+generated artifacts are JIT generation 20. Loaders fail closed on a retired
+generation, ABI, module or plan version, wrong layer/stage, precision, target,
+schedule, topology, or partial module set.
+
+Common M0/M1 product buffers are disjoint. Device M0 uses `table` revision 2,
+`chunk32` revision 3, and `tiled128x4-v1` revision 3 with capability mask
+`0x1b`. Device M1 uses revisions 2, 3, and 4 respectively with capability mask
+`0x0b`. Host M1 `chunk32` remains revision 2 with the host-ABI `0x1b` mask.
+No device schedule advertises alias safety; loaders reject exact input/output
+or input/input-adjoint aliases before launch.
+
+Release records are generation-strict rather than compatibility records: they
+must identify launch-plan schema `/7` and version 7, device module ABI 5, JIT
+generation 20, and `split_phase_composition=true`. Each product record also
+binds `coefficient_count = term_count * channels`; absent manifest fields or
+incomplete component identities invalidate the record.
+
+External product timing evidence uses two explicit benchmark commands. The
+`profiled_command` is the command run under the profiler and must equal the
+profiled record's `exact_command`; the later `attachment_command` includes
+`--product-timings-json` and must equal the release record's `exact_command`.
+They are intentionally different, so attaching a profile does not require a
+profiled record to predict its own later attachment. Both commands and the
+exact profiler command are hash-bound. Release validation also requires
+external expectations for the full-plugin identity, binary and manifest, each
+common module's runtime-manifest or installed-catalog provenance, and the
+profile command, source/native/extension hashes, model, system, properties and
+sample scope. Nsight product medians are accepted only from a parsed
+`cuda_gpu_kern_sum` CSV whose explicitly named forward/reverse kernel rows
+match the declared layer timings; a merely hashed opaque timing blob is not
+evidence.
+
+HIP uses the same canonical boundary and strict identity checks, but release
+claims require an architecture-qualified HIP build and execution on accessible
+AMD hardware. Source rendering or hipcc/hipRTC compilation without `/dev/kfd`
+does not establish runtime correctness or performance.
+
+## Resolution and policy
+
+For an operator that needs specialization, resolution is exact and ordered:
+
+1. Validate the native package's catalog and try the exact installed artifact.
+2. Validate and load an exact artifact from `SYMMETRIX_JIT_CACHE`.
+3. Compile the same canonical request with C++20, NVRTC, or hipRTC, publish it
+   to the cache, then validate and load it.
+4. Fail closed when no qualified implementation is available; a direct
+   request never silently changes algorithms.
+
+That ordering describes the generated-artifact resolver, but is not yet
+universal for every admitted low-memory M0/R0 node. During shadow
+qualification, an eligible node with a frozen built-in first tries an exact
+installed candidate when that stage/package mode provides one, then may select
+the frozen built-in after an installed miss or rejection instead of continuing
+to cache/runtime. With no installed candidate it may select the built-in
+immediately. This temporary oracle exception ends only when the frozen M0/R0
+retirement gates pass; it must not be presented as a cache or runtime artifact.
+
+Installed lookup requires an exact operator identity, backend target, ABI, and
+capability word; it never copies package data into the cache. A rejected
+installed artifact produces an origin-specific diagnostic and runtime
+resolution continues when the caller permits it. Mutable cache load failures
+use quarantine and one rebuild/reload attempt. `streamed_edges="direct"`
+requires its generated R1 artifact and fails closed when resolution is
+exhausted. `SYMMETRIX_JIT_POLICY=required` is the default. Setting it to
+`none` is a diagnostic way to disable compilation, not permission to silently
+change algorithms. There is no compiler-free execution route; use mace-torch
+for the reference implementation.
+
+The published R0 state is semantic rather than loader-specific:
+
+- `implementation`: `generic` or `generated`;
+- `backend`: `host`, `cuda`, or `hip`;
+- `artifact_origin`: `prebuilt`, `cache`, `runtime`, or null when there is no
+  external artifact;
+- `schedule`, `profile`, and `artifact_id`: independent fields.
+
+Do not infer implementation from a `.so`, cubin, or code-object path. In
+particular, `prebuilt` and `runtime` are origins of the same generated
+implementation. During the remaining R0 retirement campaign, the internal
+frozen oracle reports through this public schema with a null origin and a
+`frozen` schedule; its private loader route is qualification-only.
+
+## Source-keyed stage preparation
+
+This source-keyed stage preparation covers staged MH0 (five or nine stages)
+and MH1 (nine, seventeen, or twenty-five stages for one, two, or three
+interactions). Each uses `stage_key = SHA-256(semantic generated source)`.
+The semantic bytes are the
+exact generated source with exactly one delimited query-only metadata block
+removed. Target, portability, ISA, ABI, JIT generation, precision, numerical
+policy, and effective compile options stay inside the hash; package version,
+compilation date, compiler identity, paths, and source revisions may appear in
+the excluded block but never select an artifact. There is no bundle key,
+request key, or expanded build-request document.
+
+Each stage is resolved independently: explicitly requested source-retaining
+roots, installed source-free package roots, the user stage cache, then
+compile-on-miss. A local cache entry retains generated source and recomputes
+the stage key before admission. An installed package entry contains only the
+artifact and its per-stage manifest; the recorded source hash is trusted
+release provenance, because no source is shipped to recompute it. Package roots
+are read-only and compilation writes only to the user cache. Cold preparation
+compiles missing stages with four workers by default (`stage_jobs=1` is
+sequential); warm reuse loads validated entries without a compiler.
+
+Host stages carry a semantic portability tag and effective ISA identity.
+`automatic` tries native then portable (x86-64-v3) candidates without a
+compiler probe. The requested and selected tiers both contribute to the key.
+On x86-64-v3 capable CPUs the Python MH0 and MH1 FP32 resolvers also check for a
+complete package built with `--host-target portable` after both automatic
+candidates miss. This last probe requires all rows from package roots and
+never compiles. Explicit targets or flags disable this extra probe. Other
+declared tiers require a matching `SYMMETRIX_JIT_HOST_TARGET`.
+
+An optional standalone prebuild uses the same native registry, resolver,
+hashing, scheduler, and loader after a native build:
+
+```bash
+python tools/symmetrix_build.py stage-package \
+    --model model.json --pipeline mh1 --target host --host-target portable \
+    --output-root /path/to/stage-package --stage-jobs 4
+```
+
+It is not a CMake configure or build dependency, and `--wheel/--output-wheel`
+injects a validated source-free root into a new wheel rather than editing one
+in place. After repair, run
+`python tools/check_wheel_contents.py --require-cpu-runtime --require-stage-package /path/to/stage-package final.whl`
+for a CPU wheel. This requires the exact producer manifests and binaries
+beside the backend, including stages that a particular walk may skip.
+An installed calculator still needs the matching model and explicit
+`execution_pipeline="staged"`. The operator-artifact modes below remain a
+separate catalog.
+
+For two-interaction compact MACE, use `--pipeline mh0`. Learned table
+values can vary across exports when all nine rendered stage keys and access
+contracts still match. For example, changing only the R1 spline count
+invalidates both R1 stages. An incomplete explicitly portable set cannot
+satisfy the extra automatic probe. With preparation enabled the resolver
+resumes the original automatic candidate order. An explicitly portable
+request can reuse the matching rows and compile only the missing ones.
+Package-only lookup still permits ordinary cache hits, so use an empty
+private cache to verify installed coverage.
+
+The calculator also needs the direct R1 plugin and any R0, M0 and M1
+operators requested by the execution plan. Verify their installed identities
+and origins separately. A stage package alone does not guarantee a
+compiler-free launch.
+
+## Package modes and release policy
+
+`SYMMETRIX_PREBUILT_OPERATOR_ARTIFACTS` and
+`--prebuilt-operator-artifacts` accept three values:
+
+| Mode | Installed generated operators | Unique artifacts per target | Intended use |
+|---|---|---:|---|
+| `off` | none | 0 | minimal/debug build; required stages resolve through cache/runtime |
+| `r0` | verified unity-weight R0 | 6 | source-build default, `cpu-avx512`, and non-`cuda13-sm120` CUDA release wheels |
+| `full` | exact R1, R0, M0, and M1 foundation bundles | 32 | portable CPU (`x86-64-v3`) and `cuda13-sm120` release wheels (via `MH0_AOT_MODEL`, alongside the 9-stage FP32 MH0 package) |
+
+The six R0 artifacts are three deduplicated channel shapes (96, 128, and 224)
+in FP32 and FP64 at angular cutoff 3. Full mode adds five exact R1 and five
+exact M0 bundle identities plus three scalar M1 profiles per precision. Model
+aliases share identities and do not create binaries. Uncommon channel/angular
+shapes, contracts outside the verified manifest, and weighted-edge R0 use
+runtime generation and then the normal cache path.
+
+Release workflows (`release-cpu-wheels.yaml` for portable `x86-64-v3` and
+`release-cuda-wheels.yaml` for `cuda13-sm120`) set
+`MH0_AOT_MODEL=canonical-model-json/mace-mpa-0-medium.json`, which builds with
+`--prebuilt-operator-artifacts full` and bundles the nine FP32 MH0 stage
+artifacts; `release-backend-wheels.yaml` (`cpu-avx512`) and other CUDA release
+targets keep `r0`.
+
+## Integrity and cache security
+
+Installed artifacts are immutable package data. The catalog checksum is bound
+into native build information; validation rejects a symlinked package root or
+data member, unsafe/absolute path, catalog or binary checksum mismatch,
+unexpected or missing member, wrong byte count, target, ABI, capability, or
+source/compiler provenance. `symmetrix version --probe --json` and
+`symmetrix doctor --json` expose this validation and the catalog mode, count,
+bytes, duration, target, and hashes.
+
+Release benchmark evidence preserves the same distinction. Runtime-generated
+common products bind the sibling manifest and binary hashes; installed common
+products bind the already validated package catalog, the exact catalog-entry
+hash, and the binary hash, because an installed binary need not have a sibling
+manifest. Per-layer product bytes are not invented: scratch and retention are
+reported by the composed MH-1 arena, while the layer record explicitly marks
+that apportionment unavailable. Launch counters use a captured benchmark
+window and separate warmup, timed-sample, and total deltas. Release validation
+requires an explicit in-process affinity request and exact expected product
+dimensions, identities, and artifact hashes.
+
+The JIT cache is mutable executable content and has a different trust model.
+New roots are created owner-only, entries are content-addressed, and manifests,
+target identity, size, and SHA-256 are validated before load. Globally writable
+cache and artifact directories produce a runtime warning because another user
+can replace code. Production and qualification should treat that warning as a
+failure, use one user-owned task/backend cache, and never use cache contents as
+evidence of what a wheel shipped. Cache quarantine/rebuild is valid only for
+mutable cache artifacts; package data is never modified or quarantined.
+
+### Schedule decisions
+
+Staged MH0 CUDA FP32 autotuning reuses the existing per-stage artifact
+identity and stores its measured schedule decisions as separate JSON records
+under `schedules/` in the private user JIT cache. A source-retaining
+`Pipeline` cache takes precedence when explicitly supplied. Each record's
+identity binds the CUDA architecture, driver version, stage, precision,
+structure fingerprint, cubin digest, applicable launch-policy overrides,
+and tuning policy version. Reads validate ownership, permissions, record
+identity, and the digest of the decision. Malformed or incompatible
+records trigger fresh measurement. Publication replaces a complete data
+record atomically; a write failure leaves the measured decision in memory.
+
+The first nonempty launch isolates trial outputs in scratch, checks numerical
+parity and times candidates with CUDA events. Later launches invoke the
+resolved kernel. The model's prepared numerical radial tables use bounded
+evaluator-owned in-memory caches, independent of the artifact and schedule
+cache on disk. See {doc}`/reference/python_api` for options and diagnostic
+fields.
 
 Host artifacts are model-, precision-, ABI-, generation-, and target-specific.
-Automatic CUDA and HIP direct specialization uses NVRTC and hipRTC. Deprecated
-explicit NVCC and hipcc compiler selections remain for compatible standard R1
-artifacts; generated MACE-MH-1 HIP programs require hipRTC, and FP64
-MACE-MH-1 CUDA programs require NVRTC. The ahead-of-time extension still
-determines Kokkos and SpheriCart support. Required artifacts must be prepared
-before LAMMPS production runs.
+Automatic CUDA and HIP specialization uses NVRTC and hipRTC. Deprecated
+explicit NVCC and hipcc selections remain only for compatible standard R1
+artifacts. LAMMPS consumes prepared whole-module artifacts; an explicit staged
+request (`execution_stage_pipeline staged`) may compile missing stages during
+setup on host, CUDA (`sm_<arch>`), and HIP (`gfx<arch>`) builds when
+compile-on-miss is enabled (`stage_compile_on_miss no` and `package-only`
+never invoke a compiler).
 
-The direct-execution architecture and cache invariants are described in
-{doc}`/streamed_edge_execution`. The implementation in
-`symmetrix/source/symmetrix/jit.py` is authoritative for compiler discovery,
-cache identity, publication, and validation.
-
-Use a task- and backend-specific cache and require direct specialization when
+Use a task- and backend-specific cache and require specialization when
 qualifying it:
 
 ```bash
@@ -23,19 +286,33 @@ symmetrix_prepare_jit_host_artifact \
     --model srtio3-mace.json --precision float64
 ```
 
-Production native-backed preparation passes the package build's full
-`source_content_sha256` into the canonical artifact key and manifest and
-includes it in the artifact basename as `_src<hash>`. Generated plugins can
-include or interact with native headers and runtime behavior outside their
-generated translation unit, so qualification must reject a stale source
-identity instead of relying on cache-directory rotation. Keep both the
-incremental package build root and task/backend JIT cache root across edits.
-Run artifact preparation and calculation in fresh processes after a package
-reinstall, require the selected artifact path to be below the current cache
-root, and verify its manifest and basename against the loaded extension.
-The low-level compiler API permits an omitted identity for isolated compiler
-diagnostics; those artifacts must not be used for qualification.
+On Linux, the cache filesystem must support atomic no-replace publication
+through `renameat2(..., RENAME_NOREPLACE)`. Local ext4 and tmpfs support it;
+some network filesystems such as parastor and Lustre on older kernels return
+`EINVAL`, `ENOSYS`, or `ENOTSUP`. Use a node-local cache such as `/dev/shm` on
+those systems. If node-local storage is unavailable,
+`SYMMETRIX_JIT_PUBLISH=lock-fallback` enables destination-adjacent lock-file
+publication followed by ordinary rename. This is an explicit degraded mode
+with a small cross-process race window; atomic publication remains the default.
+
+Production preparation includes the package's complete
+`source_content_sha256` in the cache key, manifest, and `_src<hash>` artifact
+basename. After rebuilding the extension, stop old processes and prepare/load
+artifacts in a fresh process. Verify that the manifest source hash matches the
+loaded extension and that the selected path belongs to the intended cache or
+installed package root.
 
 Prepare standard MACE or MACEField R1 device artifacts with
-`symmetrix_prepare_jit_device_artifact` on the target GPU. LAMMPS consumes
-prepared artifacts but never invokes the compiler.
+`symmetrix_prepare_jit_device_artifact` on the exact target GPU. The broader
+cache concurrency and execution invariants are in
+{doc}`/streamed_edge_execution`.
+
+## R0 retirement status
+
+The generated artifact pipeline is complete, but frozen R0 retirement is still
+gated: CUDA passed its 48-case retirement gate, while CPU had one small-graph
+FP64 stress outlier above the 1.05 per-case ceiling and HIP R0 retirement
+requires a recorded execution campaign on qualified AMD hardware.
+Consequently, `mace_standard_r0.hpp` and frozen dispatch remain as the
+qualification oracle until the CPU and HIP gates pass stable campaigns and
+removal is separately reviewed.

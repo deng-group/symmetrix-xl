@@ -1,10 +1,10 @@
 {
   "schema": "symmetrix.foundation-model-support-matrix",
-  "version": 1,
+  "version": 5,
   "models": [
     {"id":"mace-omat-0-small","downloader_key":"small-omat-0","filename":"mace-omat-0-small.model","url":"https://github.com/ACEsuit/mace-foundations/releases/download/mace_omat_0/mace-omat-0-small.model","sha256":"0abfde07862cf1e93b8b4d03cb702f29ce9c344ff2fc4de2ec0d7166d6c113a5","head":null,"contract_group":"standard-l0","chemistry":{"C64":true,"STO40":true}},
     {"id":"mace-omat-0-medium","downloader_key":"medium-omat-0","filename":"mace-omat-0-medium.model","url":"https://github.com/ACEsuit/mace-foundations/releases/download/mace_omat_0/mace-omat-0-medium.model","sha256":"d4b14be9afa294eebdbe31a0280b26a0fa29715771e978cbfd3ca24e0d90307a","head":null,"contract_group":"standard-l1","chemistry":{"C64":true,"STO40":true}},
-    {"id":"mace-mpa-0-medium","downloader_key":"medium-mpa-0","filename":"mace-mpa-0-medium.model","url":"https://github.com/ACEsuit/mace-mp/releases/download/mace_mpa_0/mace-mpa-0-medium.model","sha256":"75428afe3a1d7d8062e19bcaabd5c433623cabf308242ec9fb493e38604fb638","head":null,"contract_group":"standard-l1","chemistry":{"C64":true,"STO40":true}},
+    {"id":"mace-mpa-0-medium","downloader_key":"medium-mpa-0","filename":"mace-mpa-0-medium.model","url":"https://github.com/ACEsuit/mace-mp/releases/download/mace_mpa_0/mace-mpa-0-medium.model","sha256":"75428afe3a1d7d8062e19bcaabd5c433623cabf308242ec9fb493e38604fb638","head":null,"contract_group":"standard-l1","canonical_export":{"r1_num_spline_points":1024,"spline_grid_min":0.5},"chemistry":{"C64":true,"STO40":true}},
     {"id":"mace-mp-0b-small","downloader_key":"small-0b","filename":"mace_agnesi_small.model","url":"https://github.com/ACEsuit/mace-mp/releases/download/mace_mp_0b/mace_agnesi_small.model","sha256":"7e3a0abcaf41e03a80e69f778e1b11b29de1cca704783dc25917a736392f8cf0","head":null,"contract_group":"standard-l0-candidate","chemistry":{"C64":true,"STO40":true}},
     {"id":"mace-mp-0b-medium","downloader_key":"medium-0b","filename":"mace_agnesi_medium.model","url":"https://github.com/ACEsuit/mace-mp/releases/download/mace_mp_0b/mace_agnesi_medium.model","sha256":"ab8baff639a8f295f3eccad3d3ccf574efb6fb63220bd52cd88664211569e521","head":null,"contract_group":"standard-l1-candidate","chemistry":{"C64":true,"STO40":true}},
     {"id":"mace-mp-0b2-small","downloader_key":"small-0b2","filename":"mace-small-density-agnesi-stress.model","url":"https://github.com/ACEsuit/mace-mp/releases/download/mace_mp_0b2/mace-small-density-agnesi-stress.model","sha256":"d5773bf9440e96d6eb8c598f84bd0e6369fcfa432f626a87f890e07da3c651c9","head":null,"contract_group":"standard-l0-candidate","chemistry":{"C64":true,"STO40":true}},
@@ -36,6 +36,21 @@
     {"model":"mace-off23-large","structure":"C64","dtype":"float32","backend":"hip"},
     {"model":"mace-off23-large","structure":"C64","dtype":"float64","backend":"hip"}
   ],
+  "long_range_capacity": {
+    "version": 1,
+    "description": "Optional vocabulary for the global (k-space) operator layer; see docs/developer/execution_planner.md for workspace and capacity reporting. A capacity probe carries it as a long_range block only when its model has that layer; probes and manifests without it are unaffected.",
+    "probe_fields": {
+      "n_k": "positive int; half-sphere k-point count flattened over graphs. At fixed k-cut it grows linearly with cell volume (N_k ~= V*k_c^3/(12*pi^2) for orthogonal cells), so molecular systems in large vacuum boxes pay n_k proportional to box volume.",
+      "table_bytes": "non-negative int; dense cos/sin table bytes = 2 * n_k * atoms * dtype itemsize (fp32: 8 * n_k * atoms; fp64: 16 * n_k * atoms). Both tables are [n_k, atoms], dominate the layer's memory, and are rebuilt every step.",
+      "correction_mode": "one of correction_modes; the analytic O(N) correction terms selected by the graph pbc class.",
+      "rebuild_on_cell_change": "bool; true when a cell change forces the k-grid, masks, per-k factors, and tables to rebuild. Fixed-cell steps rebuild only the tables (one K*R^T GEMM plus transcendentals); under NPT every step pays the full rebuild."
+    },
+    "correction_modes": {
+      "makov-payne-dabo": "molecule (F,F,F): monopole-dipole-quadrupole box energy term plus point-charge corrective node fields",
+      "slab-dipole": "slab (T,T,F): dipole energy term plus z-dipole corrective node fields",
+      "none": "bulk (T,T,T) and any other pbc pattern: k-space term only"
+    }
+  },
   "cross_precision_tolerances": {
     "energy_abs_eV_per_atom":0.0005,
     "forces_max_abs_eV_per_A":0.005,

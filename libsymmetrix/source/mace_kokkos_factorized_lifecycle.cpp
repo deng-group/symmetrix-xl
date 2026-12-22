@@ -1,6 +1,9 @@
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
@@ -30,11 +33,14 @@
 #include "sphericart_cuda.hpp"
 #include "spherical_harmonic_device.hpp"
 
+#include "cblas.hpp"
 #include "tools_kokkos.hpp"
 #include "mace_kokkos.hpp"
 #include "neighbor_graph_kokkos.hpp"
+#include "mace_kokkos_edge_geometry_shift.hpp"
 #include "device_backend.hpp"
 #include "factorized_blas.hpp"
+#include "standard_r0_pair.hpp"
 
 using Kokkos::ALL;
 using Kokkos::LayoutRight;
@@ -143,33 +149,44 @@ void copy_int_prefix(
 } // namespace
 
 template <typename Precision>
+bool MACEKokkos<Precision>::prepared_graph_staged_tiled() const
+{
+    return factorized_prepared_graph_staged_tiled;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::require_whole_module_graph() const
+{
+    if (factorized_prepared_graph_staged_tiled)
+        throw std::invalid_argument(
+            "the prepared graph was built for the staged tiled walk and carries no "
+            "whole-module edge tables; evaluate through the staged tiled walk, or "
+            "clear use_tiled_execution and prepare the graph again");
+}
+
+template <typename Precision>
 std::string MACEKokkos<Precision>::streamed_edges_mode() const
 {
-    return mace_streamed_edges_mode_name(streamed_edges);
+    return execution_mode_name(streamed_edges);
 }
 
 template <typename Precision>
 void MACEKokkos<Precision>::set_execution_plan_request(
     std::string algorithm, std::string profile, std::string debug_plan)
 {
-    const auto requested = parse_mace_streamed_edges_mode(algorithm);
+    const auto requested = parse_execution_mode(algorithm);
     set_streamed_edges(std::move(algorithm));
     execution_plan_.requested_algorithm = requested;
     execution_plan_.requested_profile =
         symmetrix::execution::parse_execution_profile(profile);
-    if (!debug_plan.empty()
-        && debug_plan != "mh0-direct-speed"
-        && debug_plan != "mh0-direct-capacity-retained"
-        && debug_plan != "mh0-direct-capacity-y-only"
-        && debug_plan != "mh0-single-layer-tiled-v1"
-        && debug_plan != "mh0-dual-layer-tiled-v1")
+    if (!debug_plan.empty() && !plan_candidate_space().declares(debug_plan))
         throw std::invalid_argument(
             "_debug_execution_plan must be one of 'mh0-direct-speed', "
             "'mh0-direct-capacity-retained', or "
             "'mh0-direct-capacity-y-only', or "
             "'mh0-single-layer-tiled-v1', or "
             "'mh0-dual-layer-tiled-v1'.");
-    if (!debug_plan.empty() && !mace_uses_direct_execution(requested))
+    if (!debug_plan.empty() && !uses_direct_execution(requested))
         throw std::invalid_argument(
             "_debug_execution_plan requires streamed_edges='direct'.");
     if (debug_plan == "mh0-direct-speed"
@@ -203,13 +220,6 @@ void MACEKokkos<Precision>::resolve_execution_plan()
     if (execution_plan_.requested_algorithm != streamed_edges)
         throw std::logic_error(
             "execution-plan algorithm differs from the active streamed-edge mode.");
-    if (!mace_uses_direct_execution(streamed_edges)) {
-        execution_plan_.state = "active";
-        execution_plan_.selected_id = streamed_edges == MACEStreamedEdgesMode::generic
-            ? "generic" : "legacy-materialized";
-        execution_plan_.selection_reason = "explicit compatibility algorithm";
-        return;
-    }
     if (execution_plan_.requested_profile
         == symmetrix::execution::ExecutionProfile::capacity) {
         set_low_memory(true);
@@ -234,99 +244,100 @@ MACEKokkos<Precision>::execution_plan_report() const
     return execution_plan_;
 }
 
+// --- Family adapter lifecycle ----------------------------------------------
+// The neutral lifecycle names delegate to the MH-0 entry points that own the
+// behaviour; nothing here re-implements a preparation or a reduction.
+
+template <typename Precision>
+std::uint64_t MACEKokkos<Precision>::prepare_graph(
+    const int num_nodes, const std::span<const int> node_types,
+    const std::span<const int> num_neigh,
+    const std::span<const int> neigh_indices,
+    const std::span<const int> neigh_types)
+{
+    return prepare_factorized_graph(
+        num_nodes, node_types, num_neigh, neigh_indices, neigh_types);
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::prepare_geometry(
+    const std::uint64_t graph_generation,
+    const std::span<const double> reference_positions,
+    const std::span<const double> reference_xyz,
+    const std::span<const double> cell,
+    const std::span<const double> inverse_cell,
+    const std::span<const int> pbc)
+{
+    prepare_factorized_geometry(graph_generation, reference_positions,
+        reference_xyz, cell, inverse_cell, pbc);
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::compute_prepared(
+    const std::uint64_t graph_generation, const std::span<const double> xyz,
+    const std::span<const double> distances)
+{
+    compute_prepared_factorized(graph_generation, xyz, distances);
+}
+
+template <typename Precision>
+std::uint64_t MACEKokkos<Precision>::graph_generation() const
+{
+    return factorized_prepared_graph_generation;
+}
+
+template <typename Precision>
+std::uint64_t MACEKokkos<Precision>::geometry_generation() const
+{
+    return factorized_prepared_geometry_graph_generation;
+}
+
 template <typename Precision>
 void MACEKokkos<Precision>::set_streamed_edges(std::string mode)
 {
-    const auto requested = parse_mace_streamed_edges_mode(mode);
-    if (requested != MACEStreamedEdgesMode::materialized && !supports_streamed_edges())
+    ExecutionMode requested = ExecutionMode::direct;
+    try {
+        requested = parse_execution_mode(mode);
+    } catch (const std::invalid_argument& error) {
+        // The parser is shared by every family, so its text stays
+        // family-neutral; the guidance a retired spelling needs is the
+        // family's to add, because only it knows what replaces the route for
+        // its own users.
         throw std::invalid_argument(
-            "Streamed edges require a format-v2 compact MACE or MACEField model.");
-    if (mace_uses_prepared_execution(requested) && !supports_factorized())
+            std::string(error.what())
+            + " Use mace-torch for the reference implementation.");
+    }
+    validate_model_execution_mode(requested);
+    if (uses_prepared_execution(requested) && !supports_factorized())
         throw std::invalid_argument(
             "direct execution requires a factorable format-v2 "
             "compact MACE model.");
+    if (requested != streamed_edges)
+        on_model_execution_mode_change(streamed_edges, requested);
     Kokkos::fence();
-    invalidate_all_interactions_prepared_graph();
     streamed_edges = requested;
-    if (mace_uses_direct_execution(streamed_edges)
+    if (uses_direct_execution(streamed_edges)
         && (jit_host_plugin_ready() || jit_device_plugin_ready()))
         factorized_source_strategy = FactorizedSourceStrategy::jit_plugin;
     if (use_m0_module())
         release_m0_polynomial_workspace();
     standard_r0_module_active = false;
+    standard_r0_segmented_forward_active = false;
     standard_r0_density_scale_fused = false;
-    if (streamed_edges == MACEStreamedEdgesMode::generic
-        || mace_uses_prepared_execution(streamed_edges)) {
-        R1 = decltype(R1)();
-        R1_deriv = decltype(R1_deriv)();
-    }
-    if (mace_uses_prepared_execution(streamed_edges)) {
-        active_types.clear();
-        factorized_ready = false;
-        factorized_schedule_dirty = true;
-        invalidate_factorized_prepared_graph();
-        Phi1r = decltype(Phi1r)();
-        Phi1 = decltype(Phi1)();
-        dPhi1r = decltype(dPhi1r)();
-        dPhi1 = decltype(dPhi1)();
-    }
-    if (streamed_edges == MACEStreamedEdgesMode::generic
-        || mace_uses_prepared_execution(streamed_edges)) {
-        R0 = decltype(R0)();
-        R0_deriv = decltype(R0_deriv)();
-    }
-    if (mace_uses_prepared_execution(streamed_edges)) {
-        A0_spline_values = decltype(A0_spline_values)();
-        A0_spline_derivs = decltype(A0_spline_derivs)();
-    }
-}
-
-template <typename Precision>
-void MACEKokkos<Precision>::prepare_streamed_edge_schedule(
-    const int num_nodes,
-    const int num_edges,
-    Kokkos::View<const int*> num_neigh)
-{
-    if (streamed_first_neigh.extent(0) != num_nodes)
-        Kokkos::realloc(streamed_first_neigh, num_nodes);
-    auto first_neigh = streamed_first_neigh;
-    Kokkos::parallel_scan(
-        "MACEKokkos::prepare_streamed_edge_schedule",
-        num_nodes,
-        KOKKOS_LAMBDA (const int i, int& update, const bool final) {
-            if (final)
-                first_neigh(i) = update;
-            update += num_neigh(i);
-        });
-    Kokkos::fence();
-    all_interactions_schedule_build_count += 1;
-
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    if (streamed_edges != MACEStreamedEdgesMode::generic
-        && !supports_fused_streamed_reverse()
-        && num_edges > streamed_edge_owned_limit) {
-        streamed_edge_receivers = Kokkos::View<int*>();
-        return;
-    }
-    if (streamed_edge_receivers.extent(0) != num_edges)
-        Kokkos::realloc(streamed_edge_receivers, num_edges);
-    auto edge_receivers = streamed_edge_receivers;
-    Kokkos::parallel_for(
-        "MACEKokkos::prepare_streamed_edge_receivers",
-        Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO),
-        KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-            const int i = team_member.league_rank();
-            const int i0 = first_neigh(i);
-            Kokkos::parallel_for(
-                Kokkos::TeamThreadRange(team_member, num_neigh(i)),
-                [=] (const int j) {
-                    edge_receivers(i0+j) = i;
-                });
-        });
-    Kokkos::fence();
-#else
-    static_cast<void>(num_edges);
-#endif
+    R1 = decltype(R1)();
+    R1_deriv = decltype(R1_deriv)();
+    active_types.clear();
+    factorized_ready = false;
+    factorized_schedule_dirty = true;
+    invalidate_factorized_prepared_graph();
+    Phi1r = decltype(Phi1r)();
+    Phi1 = decltype(Phi1)();
+    dPhi1r = decltype(dPhi1r)();
+    dPhi1 = decltype(dPhi1)();
+    R0 = decltype(R0)();
+    R0_deriv = decltype(R0_deriv)();
+    A0_spline_values = decltype(A0_spline_values)();
+    A0_spline_derivs = decltype(A0_spline_derivs)();
 }
 
 template <typename Precision>
@@ -389,21 +400,21 @@ void MACEKokkos<Precision>::invalidate_factorized_operator_benchmark()
 template <typename Precision>
 void MACEKokkos<Precision>::begin_factorized_production_evaluation()
 {
+    if (alchemical_weights_active())
+        validate_alchemical_execution();
     begin_metal_evaluation();
-    if (mace_uses_direct_execution(streamed_edges)) {
-        if (!single_layer_readout
-            && !jit_host_plugin_ready() && !jit_device_plugin_ready())
-            throw std::runtime_error(
-                "streamed_edges='direct' requires a loaded RTC artifact; "
-                "direct execution does not fall back to another algorithm.");
-        if (factorized_observer_enabled || execution_parameter_gradients_enabled)
-            throw std::invalid_argument(
-                "streamed_edges='direct' does not support Execution observers "
-                "or parameter gradients; these features are unavailable.");
-    }
+    if (uses_direct_execution(streamed_edges)
+        && !single_layer_readout
+        && !factorized_observer_enabled
+        && !execution_parameter_gradients_enabled
+        && !jit_host_plugin_ready() && !jit_device_plugin_ready())
+        throw std::runtime_error(
+            "streamed_edges='direct' requires a loaded RTC artifact; "
+            "direct execution does not fall back to another algorithm.");
     invalidate_factorized_operator_benchmark();
     factorized_completed_evaluation_epoch = 0;
     factorized_completed_evaluation_graph_generation = 0;
+    foundation_pipeline_positions_geometry_generation = 0;
 }
 
 template <typename Precision>
@@ -423,444 +434,26 @@ void MACEKokkos<Precision>::complete_factorized_prepared_evaluation(
     factorized_completed_evaluation_graph_generation = graph_generation;
 }
 
-template <typename Precision>
-void MACEKokkos<Precision>::invalidate_all_interactions_prepared_graph()
-{
-    all_interactions_prepared_graph_generation = 0;
-    all_interactions_prepared_geometry_graph_generation = 0;
-    all_interactions_completed_graph_generation = 0;
-    all_interactions_active_edge_count = 0;
-}
-
-template <typename Precision>
-std::uint64_t MACEKokkos<Precision>::prepare_all_interactions_graph(
-    const int num_nodes,
-    const std::span<const int> node_types,
-    const std::span<const int> num_neigh,
-    const std::span<const int> neigh_indices,
-    const std::span<const int> neigh_types)
-{
-    if (streamed_edges != MACEStreamedEdgesMode::generic)
-        throw std::invalid_argument(
-            "Prepared streamed graphs require streamed_edges='generic'.");
-    if (num_nodes < 0
-        || node_types.size() != static_cast<std::size_t>(num_nodes)
-        || num_neigh.size() != static_cast<std::size_t>(num_nodes)
-        || neigh_indices.size() != neigh_types.size())
-        throw std::invalid_argument(
-            "Prepared streamed graph extents are inconsistent.");
-    validate_graph_cardinality(
-        static_cast<std::size_t>(num_nodes),
-        static_cast<std::size_t>(num_nodes),
-        neigh_indices.size());
-
-    const auto prepared_node_types = std::vector<int>(
-        node_types.begin(), node_types.end());
-    const auto prepared_num_neigh = std::vector<int>(
-        num_neigh.begin(), num_neigh.end());
-    const auto prepared_neigh_indices = std::vector<int>(
-        neigh_indices.begin(), neigh_indices.end());
-    const auto prepared_neigh_types = std::vector<int>(
-        neigh_types.begin(), neigh_types.end());
-    std::size_t counted_edges = 0;
-    for (int receiver=0; receiver<num_nodes; ++receiver) {
-        if (prepared_num_neigh[receiver] < 0)
-            throw std::invalid_argument(
-                "Prepared streamed receiver degree is negative.");
-        counted_edges += static_cast<std::size_t>(
-            prepared_num_neigh[receiver]);
-        if (prepared_node_types[receiver] < 0
-            || prepared_node_types[receiver]
-                >= static_cast<int>(atomic_numbers_host.size()))
-            throw std::out_of_range(
-                "Prepared streamed node type is out of range.");
-    }
-    if (counted_edges != prepared_neigh_indices.size())
-        throw std::invalid_argument(
-            "Prepared streamed receiver degrees do not sum to the edge count.");
-    for (std::size_t edge=0; edge<prepared_neigh_indices.size(); ++edge) {
-        if (prepared_neigh_indices[edge] < 0
-            || prepared_neigh_indices[edge] >= num_nodes)
-            throw std::out_of_range(
-                "Prepared streamed source index is out of range.");
-        if (prepared_neigh_types[edge] < 0
-            || prepared_neigh_types[edge]
-                >= static_cast<int>(atomic_numbers_host.size()))
-            throw std::out_of_range(
-                "Prepared streamed neighbor type is out of range.");
-    }
-
-    const bool same_identity = all_interactions_prepared_graph_generation != 0
-        && prepared_node_types == all_interactions_node_types_host
-        && prepared_num_neigh == all_interactions_num_neigh_host
-        && prepared_neigh_indices == all_interactions_neigh_indices_host
-        && prepared_neigh_types == all_interactions_neigh_types_host;
-    if (same_identity)
-        return all_interactions_prepared_graph_generation;
-
-    invalidate_all_interactions_prepared_graph();
-    std::vector<int> candidate_first_neigh(num_nodes);
-    std::vector<int> candidate_edge_receivers(prepared_neigh_indices.size());
-    int edge_offset = 0;
-    for (int receiver=0; receiver<num_nodes; ++receiver) {
-        candidate_first_neigh[receiver] = edge_offset;
-        for (int offset=0; offset<prepared_num_neigh[receiver]; ++offset)
-            candidate_edge_receivers[edge_offset+offset] = receiver;
-        edge_offset += prepared_num_neigh[receiver];
-    }
-
-    all_interactions_candidate_node_types = toKokkosView(
-        "Streamed all candidate node types", prepared_node_types);
-    all_interactions_candidate_num_neigh = toKokkosView(
-        "Streamed all candidate receiver degrees", prepared_num_neigh);
-    all_interactions_candidate_first_neigh = toKokkosView(
-        "Streamed all candidate receiver offsets", candidate_first_neigh);
-    all_interactions_candidate_edge_receivers = toKokkosView(
-        "Streamed all candidate receivers", candidate_edge_receivers);
-    all_interactions_candidate_neigh_indices = toKokkosView(
-        "Streamed all candidate source indices", prepared_neigh_indices);
-    all_interactions_candidate_neigh_types = toKokkosView(
-        "Streamed all candidate neighbor types", prepared_neigh_types);
-
-    const int num_edges = static_cast<int>(prepared_neigh_indices.size());
-    if (all_interactions_capacity_nodes < num_nodes) {
-        all_interactions_active_num_neigh = Kokkos::View<int*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing,
-                "Streamed all active receiver degrees"),
-            num_nodes);
-        all_interactions_positions = Kokkos::View<double*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing, "Streamed all positions"),
-            3*static_cast<std::size_t>(num_nodes));
-        all_interactions_displacements = Kokkos::View<double*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing, "Streamed all displacements"),
-            3*static_cast<std::size_t>(num_nodes));
-        all_interactions_capacity_nodes = num_nodes;
-    }
-    if (all_interactions_capacity_edges < num_edges) {
-        all_interactions_candidate_active = Kokkos::View<int*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing, "Streamed all active flags"),
-            num_edges);
-        all_interactions_active_neigh_indices = Kokkos::View<int*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing,
-                "Streamed all active source indices"),
-            num_edges);
-        all_interactions_active_edge_receivers = Kokkos::View<int*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing,
-                "Streamed all active edge receivers"),
-            num_edges);
-        all_interactions_active_neigh_types = Kokkos::View<int*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing,
-                "Streamed all active neighbor types"),
-            num_edges);
-        all_interactions_candidate_xyz = Kokkos::View<double*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing,
-                "Streamed all candidate displacements"),
-            3*static_cast<std::size_t>(num_edges));
-        all_interactions_candidate_r = Kokkos::View<double*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing,
-                "Streamed all candidate distances"),
-            num_edges);
-        all_interactions_active_xyz = Kokkos::View<double*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing,
-                "Streamed all active displacements"),
-            3*static_cast<std::size_t>(num_edges));
-        all_interactions_active_r = Kokkos::View<double*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing, "Streamed all active distances"),
-            num_edges);
-        all_interactions_capacity_edges = num_edges;
-    }
-    if (all_interactions_geometry_invalid.extent(0) != 1)
-        all_interactions_geometry_invalid = Kokkos::View<int*>(
-            "Streamed all geometry invalid", 1);
-    Kokkos::fence("Streamed all explicit graph preparation");
-
-    all_interactions_node_types_host = prepared_node_types;
-    all_interactions_num_neigh_host = prepared_num_neigh;
-    all_interactions_neigh_indices_host = prepared_neigh_indices;
-    all_interactions_neigh_types_host = prepared_neigh_types;
-    all_interactions_graph_generation_counter += 1;
-    if (all_interactions_graph_generation_counter == 0)
-        all_interactions_graph_generation_counter += 1;
-    all_interactions_prepared_graph_generation =
-        all_interactions_graph_generation_counter;
-    all_interactions_prepared_graph_count += 1;
-    return all_interactions_prepared_graph_generation;
-}
-
-template <typename Precision>
-void MACEKokkos<Precision>::prepare_all_interactions_geometry(
-    const std::uint64_t graph_generation,
-    const std::span<const double> reference_positions,
-    const std::span<const double> reference_xyz,
-    const std::span<const double> cell,
-    const std::span<const double> inverse_cell,
-    const std::span<const int> pbc)
-{
-    if (graph_generation == 0
-        || graph_generation != all_interactions_prepared_graph_generation)
-        throw std::invalid_argument(
-            "Streamed all geometry requires the current prepared graph token.");
-    const std::size_t num_nodes = all_interactions_candidate_node_types.extent(0);
-    const std::size_t num_edges =
-        all_interactions_candidate_neigh_indices.extent(0);
-    if (reference_positions.size() != 3*num_nodes
-        || reference_xyz.size() != 3*num_edges
-        || cell.size() != 9 || inverse_cell.size() != 9 || pbc.size() != 3)
-        throw std::invalid_argument(
-            "Streamed all prepared geometry extents are inconsistent.");
-    const auto finite = [] (const double value) { return std::isfinite(value); };
-    if (!std::all_of(reference_positions.begin(), reference_positions.end(), finite)
-        || !std::all_of(reference_xyz.begin(), reference_xyz.end(), finite)
-        || !std::all_of(cell.begin(), cell.end(), finite)
-        || !std::all_of(inverse_cell.begin(), inverse_cell.end(), finite))
-        throw std::invalid_argument(
-            "Streamed all prepared geometry contains a non-finite value.");
-
-    const auto copy_double = [&] (
-        const char* label,
-        const std::span<const double> source,
-        Kokkos::View<double*>& destination) {
-        const auto host = Kokkos::View<
-            const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
-                source.data(), source.size());
-        destination = Kokkos::View<double*>(
-            Kokkos::view_alloc(
-                Kokkos::WithoutInitializing, std::string(label)),
-            source.size());
-        Kokkos::deep_copy(destination, host);
-    };
-    copy_double(
-        "Streamed all reference positions", reference_positions,
-        all_interactions_reference_positions);
-    copy_double(
-        "Streamed all reference displacements", reference_xyz,
-        all_interactions_reference_xyz);
-    copy_double("Streamed all cell", cell, all_interactions_cell);
-    copy_double(
-        "Streamed all inverse cell", inverse_cell,
-        all_interactions_inverse_cell);
-    const auto pbc_host = Kokkos::View<
-        const int*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
-            pbc.data(), pbc.size());
-    all_interactions_pbc = Kokkos::View<int*>(
-        Kokkos::view_alloc(
-            Kokkos::WithoutInitializing, "Streamed all pbc"),
-        pbc.size());
-    Kokkos::deep_copy(all_interactions_pbc, pbc_host);
-    Kokkos::fence("Streamed all geometry preparation");
-    all_interactions_prepared_geometry_graph_generation = graph_generation;
-}
-
-template <typename Precision>
-void MACEKokkos<Precision>::compute_prepared_all_interactions_positions(
-    const std::uint64_t graph_generation,
-    const std::span<const double> positions)
-{
-    if (streamed_edges != MACEStreamedEdgesMode::generic)
-        throw std::invalid_argument(
-            "Prepared streamed positions require streamed_edges='generic'.");
-    if (graph_generation == 0
-        || graph_generation != all_interactions_prepared_graph_generation
-        || graph_generation
-            != all_interactions_prepared_geometry_graph_generation)
-        throw std::invalid_argument(
-            "Streamed all positions require current graph and geometry tokens.");
-    const int num_nodes =
-        static_cast<int>(all_interactions_candidate_node_types.extent(0));
-    const int num_candidates =
-        static_cast<int>(all_interactions_candidate_neigh_indices.extent(0));
-    if (positions.size() != 3*static_cast<std::size_t>(num_nodes))
-        throw std::invalid_argument(
-            "Streamed all positions do not match the graph extent.");
-    if (!std::all_of(
-            positions.begin(), positions.end(),
-            [] (const double value) { return std::isfinite(value); }))
-        throw std::invalid_argument(
-            "Streamed all positions contain a non-finite value.");
-
-    const auto positions_host = Kokkos::View<
-        const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
-            positions.data(), positions.size());
-    const auto current_positions = Kokkos::subview(
-        all_interactions_positions,
-        Kokkos::make_pair(std::size_t(0), positions.size()));
-    Kokkos::deep_copy(current_positions, positions_host);
-    const auto active_num_neigh = Kokkos::subview(
-        all_interactions_active_num_neigh,
-        Kokkos::make_pair(std::size_t(0), static_cast<std::size_t>(num_nodes)));
-    Kokkos::deep_copy(active_num_neigh, 0);
-    Kokkos::deep_copy(all_interactions_geometry_invalid, 0);
-
-    const auto reference_positions = all_interactions_reference_positions;
-    const auto reference_xyz = all_interactions_reference_xyz;
-    const auto cell = all_interactions_cell;
-    const auto inverse_cell = all_interactions_inverse_cell;
-    const auto pbc = all_interactions_pbc;
-    auto displacements = all_interactions_displacements;
-    Kokkos::parallel_for(
-        "MACEKokkos::all_interactions_atom_displacements",
-        num_nodes,
-        KOKKOS_LAMBDA (const int atom) {
-            double delta[3];
-            double fractional[3];
-            for (int component=0; component<3; ++component)
-                delta[component] = current_positions(3*atom+component)
-                    -reference_positions(3*atom+component);
-            if (pbc(0) == 0 && pbc(1) == 0 && pbc(2) == 0) {
-                for (int component=0; component<3; ++component)
-                    displacements(3*atom+component) = delta[component];
-                return;
-            }
-            for (int lattice=0; lattice<3; ++lattice) {
-                fractional[lattice] = 0.0;
-                for (int component=0; component<3; ++component)
-                    fractional[lattice] +=
-                        delta[component]*inverse_cell(3*component+lattice);
-                if (pbc(lattice) != 0)
-                    fractional[lattice] -= Kokkos::floor(
-                        fractional[lattice]+0.5);
-            }
-            for (int component=0; component<3; ++component) {
-                double value = 0.0;
-                for (int lattice=0; lattice<3; ++lattice)
-                    value += fractional[lattice]*cell(3*lattice+component);
-                displacements(3*atom+component) = value;
-            }
-        });
-
-    const auto candidate_receivers = all_interactions_candidate_edge_receivers;
-    const auto candidate_geometry_sources =
-        all_interactions_candidate_neigh_indices;
-    // Keep the skin topology fixed but compact the exact active graph in
-    // receiver order for the generic streamed evaluator.
-    auto candidate_active = all_interactions_candidate_active;
-    auto candidate_xyz = all_interactions_candidate_xyz;
-    auto candidate_r = all_interactions_candidate_r;
-    auto invalid = all_interactions_geometry_invalid;
-    const double cutoff = r_cut;
-    Kokkos::parallel_for(
-        "MACEKokkos::all_interactions_candidate_geometry",
-        num_candidates,
-        KOKKOS_LAMBDA (const int edge) {
-            const int receiver = candidate_receivers(edge);
-            const int source = candidate_geometry_sources(edge);
-            double vector[3];
-            double squared_distance = 0.0;
-            for (int component=0; component<3; ++component) {
-                vector[component] = reference_xyz(3*edge+component)
-                    +displacements(3*source+component)
-                    -displacements(3*receiver+component);
-                squared_distance += vector[component]*vector[component];
-            }
-            if (!Kokkos::isfinite(squared_distance)
-                || !(squared_distance > 0.0)) {
-                candidate_active(edge) = 0;
-                Kokkos::atomic_add(&invalid(0), 1);
-                return;
-            }
-            const double distance = Kokkos::sqrt(squared_distance);
-            for (int component=0; component<3; ++component)
-                candidate_xyz(3*edge+component) = vector[component];
-            candidate_r(edge) = distance;
-            const int active = distance < cutoff ? 1 : 0;
-            candidate_active(edge) = active;
-            if (active != 0)
-                Kokkos::atomic_add(&active_num_neigh(receiver), 1);
-        });
-
-    int active_edges = 0;
-    Kokkos::parallel_reduce(
-        "MACEKokkos::all_interactions_active_edge_count",
-        num_nodes,
-        KOKKOS_LAMBDA (const int receiver, int& update) {
-            update += active_num_neigh(receiver);
-        },
-        active_edges);
-    const auto invalid_host = Kokkos::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), all_interactions_geometry_invalid);
-    if (invalid_host(0) != 0)
-        throw std::invalid_argument(
-            "Streamed all positions produced an invalid edge geometry.");
-
-    prepare_streamed_edge_schedule(num_nodes, active_edges, active_num_neigh);
-    const auto candidate_first_neigh = all_interactions_candidate_first_neigh;
-    const auto candidate_num_neigh = all_interactions_candidate_num_neigh;
-    const auto candidate_sources = all_interactions_candidate_neigh_indices;
-    const auto candidate_types = all_interactions_candidate_neigh_types;
-    const auto active_first_neigh = streamed_first_neigh;
-    auto active_sources = all_interactions_active_neigh_indices;
-    auto active_types = all_interactions_active_neigh_types;
-    auto active_receivers = all_interactions_active_edge_receivers;
-    auto active_xyz = all_interactions_active_xyz;
-    auto active_r = all_interactions_active_r;
-    Kokkos::parallel_for(
-        "MACEKokkos::all_interactions_compact_active_edges",
-        num_nodes,
-        KOKKOS_LAMBDA (const int receiver) {
-            const int candidate_begin = candidate_first_neigh(receiver);
-            const int candidate_end =
-                candidate_begin+candidate_num_neigh(receiver);
-            int output = active_first_neigh(receiver);
-            for (int edge=candidate_begin; edge<candidate_end; ++edge) {
-                if (candidate_active(edge) == 0)
-                    continue;
-                active_receivers(output) = receiver;
-                active_sources(output) = candidate_sources(edge);
-                active_types(output) = candidate_types(edge);
-                active_r(output) = candidate_r(edge);
-                for (int component=0; component<3; ++component)
-                    active_xyz(3*output+component) =
-                        candidate_xyz(3*edge+component);
-                output += 1;
-            }
-        });
-
-    const auto node_types = Kokkos::View<const int*>(
-        all_interactions_candidate_node_types);
-    const auto num_neigh = Kokkos::View<const int*>(active_num_neigh);
-    const auto neigh_indices = Kokkos::subview(
-        all_interactions_active_neigh_indices,
-        Kokkos::make_pair(std::size_t(0), static_cast<std::size_t>(active_edges)));
-    const auto neigh_types = Kokkos::subview(
-        all_interactions_active_neigh_types,
-        Kokkos::make_pair(std::size_t(0), static_cast<std::size_t>(active_edges)));
-    const auto xyz = Kokkos::subview(
-        all_interactions_active_xyz,
-        Kokkos::make_pair(
-            std::size_t(0), 3*static_cast<std::size_t>(active_edges)));
-    const auto r = Kokkos::subview(
-        all_interactions_active_r,
-        Kokkos::make_pair(std::size_t(0), static_cast<std::size_t>(active_edges)));
-    compute_node_energies_forces(
-        num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r,
-        0, true);
-    all_interactions_active_edge_count = active_edges;
-    all_interactions_prepared_evaluation_count += 1;
-    all_interactions_geometry_update_count += 1;
-    all_interactions_completed_graph_generation = graph_generation;
-}
 
 template <typename Precision>
 void MACEKokkos<Precision>::invalidate_factorized_prepared_graph()
 {
+    if (alchemical_weights_active()) {
+        factorized_execution_space.fence("Release alchemical graph coefficients");
+        alchemical_node_weights = {};
+        alchemical_edge_weights = {};
+    }
     factorized_prepared_graph_generation = 0;
     factorized_prepared_geometry_graph_generation = 0;
+    factorized_prepared_batch_graph_generation = 0;
     factorized_prepared_geometry_fractional = false;
     factorized_prepared_geometry_uses_shifts = false;
+    factorized_prepared_geometry_segmented = false;
+    execution_prepared_batch_edge_offsets_host.clear();
     invalidate_factorized_operator_benchmark();
     factorized_completed_evaluation_epoch = 0;
     factorized_completed_evaluation_graph_generation = 0;
+    foundation_pipeline_positions_geometry_generation = 0;
 }
 
 template <typename Precision>
@@ -947,12 +540,12 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(
 
 template <typename Precision>
 std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(
-    const int num_receivers,
-    const int num_feature_nodes,
-    const std::span<const int> receiver_feature_indices,
-    const std::span<const int> node_types,
-    const std::span<const int> feature_types,
-    const std::span<const int> num_neigh,
+    const int requested_num_receivers,
+    const int requested_num_feature_nodes,
+    const std::span<const int> requested_receiver_feature_indices,
+    const std::span<const int> requested_node_types,
+    const std::span<const int> requested_feature_types,
+    const std::span<const int> requested_num_neigh,
     const std::span<const int> neigh_indices,
     const std::span<const int> neigh_types)
 {
@@ -960,29 +553,95 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(
     if (factorized_distributed_phase != FactorizedDistributedPhase::idle)
         throw std::logic_error(
             "A prepared factorized graph cannot change during a distributed evaluation.");
-    if (!mace_uses_prepared_execution(streamed_edges))
+    if (!uses_prepared_execution(streamed_edges))
         throw std::invalid_argument(
             "Prepared Execution R1 graphs require streamed_edges='factorized'.");
-    if (num_receivers < 0 || num_feature_nodes < num_receivers
-        || receiver_feature_indices.size()
-            != static_cast<std::size_t>(num_receivers)
-        || node_types.size() != static_cast<std::size_t>(num_receivers)
-        || feature_types.size() != static_cast<std::size_t>(num_feature_nodes)
-        || num_neigh.size() != static_cast<std::size_t>(num_receivers)
+    if (!single_layer_readout
+        && !factorized_observer_enabled
+        && !execution_parameter_gradients_enabled
+        && !jit_host_plugin_ready() && !jit_device_plugin_ready())
+        throw std::runtime_error(direct_artifact_requirement_message());
+    if (requested_num_receivers < 0
+        || requested_num_feature_nodes < requested_num_receivers
+        || requested_receiver_feature_indices.size()
+            != static_cast<std::size_t>(requested_num_receivers)
+        || requested_node_types.size()
+            != static_cast<std::size_t>(requested_num_receivers)
+        || requested_feature_types.size()
+            != static_cast<std::size_t>(requested_num_feature_nodes)
+        || requested_num_neigh.size()
+            != static_cast<std::size_t>(requested_num_receivers)
         || neigh_indices.size() != neigh_types.size())
         throw std::invalid_argument(
             "Prepared Execution R1 graph extents are inconsistent.");
     validate_graph_cardinality(
-        static_cast<std::size_t>(num_receivers),
-        static_cast<std::size_t>(num_feature_nodes),
+        static_cast<std::size_t>(requested_num_receivers),
+        static_cast<std::size_t>(requested_num_feature_nodes),
         neigh_indices.size());
-
+    if (direct_foundation_pipeline_enabled
+        && foundation_distributed_phase != FoundationDistributedPhase::idle)
+        throw std::logic_error(
+            "A staged distributed evaluation is already active; the "
+            "prepared graph cannot change.");
+    // Adjoint reuse has no alias for a feature-sized adjoint: a pinned reuse
+    // request is refused before any prepared state changes.
+    if (direct_foundation_pipeline_enabled
+        && requested_num_feature_nodes > requested_num_receivers
+        && mh0_state_policy_pinned
+        && mh0_state_policy == MH0StatePolicy::reuse_adjoints)
+        throw std::invalid_argument(
+            foundation_ghost_feature_adjoint_reuse_message());
+    // A two-layer distributed rank prepares its owned receivers only: every
+    // other local feature is a ghost receiver row that owns no edge. Expand
+    // here so the prepared graph has num_receivers == num_feature_nodes with
+    // the owned rows first; the angular h1 slabs then address every row with
+    // the packet's feature-count node stride. The owned count rides on the
+    // evaluator for the distributed entries. Single-layer keeps its
+    // receiver-owned slabs and its own ghost handling.
+    const int num_feature_nodes = requested_num_feature_nodes;
+    int num_receivers = requested_num_receivers;
+    std::span<const int> receiver_feature_indices =
+        requested_receiver_feature_indices;
+    std::span<const int> node_types = requested_node_types;
+    std::span<const int> num_neigh = requested_num_neigh;
+    std::vector<int> expanded_receivers;
+    std::vector<int> expanded_node_types;
+    std::vector<int> expanded_num_neigh;
+    if (direct_foundation_pipeline_enabled && !single_layer_readout
+        && requested_num_receivers < requested_num_feature_nodes) {
+        if (has_field_coupling)
+            throw std::invalid_argument(
+                "Staged distributed execution does not support field coupling.");
+        for (std::size_t receiver = 0;
+             receiver < requested_receiver_feature_indices.size(); ++receiver)
+            if (requested_receiver_feature_indices[receiver]
+                != static_cast<int>(receiver))
+                throw std::invalid_argument(
+                    "Staged distributed execution requires identity "
+                    "receiver feature indices.");
+        expanded_receivers.resize(
+            static_cast<std::size_t>(num_feature_nodes));
+        std::iota(expanded_receivers.begin(), expanded_receivers.end(), 0);
+        expanded_node_types.assign(
+            requested_feature_types.begin(), requested_feature_types.end());
+        expanded_num_neigh.assign(
+            static_cast<std::size_t>(num_feature_nodes), 0);
+        std::copy(requested_num_neigh.begin(), requested_num_neigh.end(),
+            expanded_num_neigh.begin());
+        receiver_feature_indices = std::span<const int>(
+            expanded_receivers.data(), expanded_receivers.size());
+        node_types = std::span<const int>(
+            expanded_node_types.data(), expanded_node_types.size());
+        num_neigh = std::span<const int>(
+            expanded_num_neigh.data(), expanded_num_neigh.size());
+        num_receivers = num_feature_nodes;
+    }
     const auto prepared_receiver_feature_indices = std::vector<int>(
         receiver_feature_indices.begin(), receiver_feature_indices.end());
     const auto prepared_node_types = std::vector<int>(
         node_types.begin(), node_types.end());
     const auto prepared_feature_types = std::vector<int>(
-        feature_types.begin(), feature_types.end());
+        requested_feature_types.begin(), requested_feature_types.end());
     const auto prepared_num_neigh = std::vector<int>(
         num_neigh.begin(), num_neigh.end());
     const auto prepared_neigh_indices = std::vector<int>(
@@ -1026,9 +685,16 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(
         if (source < 0 || source >= num_feature_nodes)
             throw std::out_of_range(
                 "Prepared Execution R1 source index is out of range.");
+    if (direct_foundation_pipeline_enabled)
+        for (std::size_t edge=0; edge<prepared_neigh_indices.size(); ++edge)
+            if (prepared_neigh_types[edge]
+                != prepared_feature_types[prepared_neigh_indices[edge]])
+                throw std::invalid_argument(
+                    "Foundation pipeline neighbor types must match source feature types.");
 
     const bool same_identity = factorized_prepared_graph_generation != 0
         && num_feature_nodes == execution_prepared_num_feature_nodes
+        && requested_num_receivers == execution_prepared_owned_receivers
         && prepared_receiver_feature_indices
             == execution_prepared_receiver_feature_indices_host
         && prepared_node_types == execution_prepared_node_types_host
@@ -1037,7 +703,11 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(
         && prepared_neigh_indices == execution_prepared_neigh_indices_host
         && prepared_neigh_types == execution_prepared_neigh_types_host
         && !factorized_schedule_dirty;
-    if (same_identity) {
+    // CSR identity omits segment boundaries and the physical-to-virtual map.
+    // Retained weighted batches stream positions without calling prepare again.
+    const bool weighted_batch = alchemical_weights_active()
+        && factorized_prepared_batch_graph_generation != 0;
+    if (same_identity && !weighted_batch) {
         factorized_last_graph_prepare_ms = std::chrono::duration<double,std::milli>(
             std::chrono::steady_clock::now()-start).count();
         return factorized_prepared_graph_generation;
@@ -1047,7 +717,7 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(
     release_dual_layer_source_schedule();
     select_low_memory_policy_for_graph(
         num_receivers, num_feature_nodes, prepared_neigh_indices.size(),
-        prepared_num_neigh);
+        prepared_num_neigh, false);
     if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active) {
         for (std::size_t edge=0; edge<prepared_neigh_indices.size(); ++edge)
             if (prepared_neigh_types[edge]
@@ -1068,6 +738,24 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(
         prepare_single_layer_tiled_workspace(num_receivers);
     if (dual_layer_tiled_plan_active)
         prepare_dual_layer_tiled_workspace(num_receivers, num_feature_nodes);
+    const bool staged_tiled = foundation_pipeline_tiled_plan_active;
+#ifdef KOKKOS_ENABLE_CUDA
+    const bool prepared_r1_admitted = direct_foundation_enabled
+        && std::is_same_v<Precision,float>
+        && num_receivers == num_feature_nodes
+        && num_channels == 128
+        && l_max == 3
+        && L_max == 1
+        && !single_layer_readout
+        && !single_layer_tiled_plan_active
+        && !dual_layer_tiled_plan_active
+        && !staged_tiled
+        && !use_receiver_local_phi1()
+        && !use_channel_tiled_phi1()
+        && edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;
+#else
+    const bool prepared_r1_admitted = false;
+#endif
     reserve_execution_geometry_workspace(
         static_cast<int>(prepared_neigh_indices.size()));
     copy_int_prefix(
@@ -1087,13 +775,141 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(
     copy_int_prefix(
         factorized_execution_space, execution_prepared_neigh_indices_storage,
         execution_prepared_neigh_indices, prepared_neigh_indices);
+    execution_prepared_r1_pair_types = {};
+    execution_prepared_r1_active = {};
+    execution_prepared_r1_spline_intervals = {};
+    execution_prepared_r1_local_coordinates = {};
+    const auto host_type_to_active = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), type_to_active);
+    if (prepared_r1_admitted) {
+        execution_prepared_r1_pair_types = Kokkos::subview(
+            execution_prepared_r1_pair_types_storage,
+            Kokkos::make_pair(std::size_t(0), prepared_neigh_types.size()));
+        execution_prepared_r1_active = Kokkos::subview(
+            execution_prepared_r1_active_storage,
+            Kokkos::make_pair(std::size_t(0), prepared_neigh_types.size()));
+        execution_prepared_r1_spline_intervals = Kokkos::subview(
+            execution_prepared_r1_spline_intervals_storage,
+            Kokkos::make_pair(std::size_t(0), prepared_neigh_types.size()));
+        execution_prepared_r1_local_coordinates = Kokkos::subview(
+            execution_prepared_r1_local_coordinates_storage,
+            Kokkos::make_pair(std::size_t(0), prepared_neigh_types.size()));
+        std::vector<int> r1_pair_types(prepared_neigh_types.size());
+        for (int receiver=0, edge=0; receiver<num_receivers; ++receiver) {
+            const int receiver_type = host_type_to_active(
+                prepared_node_types[receiver]);
+            for (int offset=0; offset<prepared_num_neigh[receiver];
+                 ++offset, ++edge) {
+                const int neighbor_type = host_type_to_active(
+                    prepared_neigh_types[edge]);
+                const int lower = std::min(receiver_type, neighbor_type);
+                const int upper = std::max(receiver_type, neighbor_type);
+                r1_pair_types[edge] = lower
+                    * (2*num_active_types-lower-1)/2 + upper;
+            }
+        }
+        auto r1_pair_types_host = Kokkos::View<const int*,Kokkos::HostSpace,
+            Kokkos::MemoryUnmanaged>(
+                r1_pair_types.data(), r1_pair_types.size());
+        Kokkos::deep_copy(
+            factorized_execution_space, execution_prepared_r1_pair_types,
+            r1_pair_types_host);
+    }
     if (!single_layer_tiled_plan_active && !dual_layer_tiled_plan_active)
         copy_int_prefix(
             factorized_execution_space, execution_prepared_neigh_types_storage,
             execution_prepared_neigh_types, prepared_neigh_types);
-    else
+    else {
         execution_prepared_neigh_types = {};
+        execution_prepared_edge_types = {};
+        execution_prepared_r0_edge_types = {};
+        execution_prepared_neighbor_offsets = {};
+        execution_prepared_neighbor_edges = {};
+    }
+    // The staged tiled walk skips the R0 segment table's fill below, so its
+    // graph leaves the offsets unbound as well.
+    if (!single_layer_tiled_plan_active && !dual_layer_tiled_plan_active
+        && !staged_tiled)
+        execution_prepared_neighbor_offsets = Kokkos::subview(
+            execution_prepared_neighbor_offsets_storage,
+            Kokkos::make_pair(
+                std::size_t(0),
+                static_cast<std::size_t>(num_receivers)
+                    *(static_cast<std::size_t>(num_active_types)+1)));
+    if (!single_layer_tiled_plan_active && !dual_layer_tiled_plan_active
+        && !staged_tiled) {
+        execution_prepared_edge_types = Kokkos::subview(
+            execution_prepared_edge_types_storage,
+            Kokkos::make_pair(std::size_t(0), prepared_neigh_types.size()));
+        execution_prepared_r0_edge_types = Kokkos::subview(
+            execution_prepared_r0_edge_types_storage,
+            Kokkos::make_pair(std::size_t(0), prepared_neigh_types.size()));
+        execution_prepared_neighbor_edges = Kokkos::subview(
+            execution_prepared_neighbor_edges_storage,
+            Kokkos::make_pair(std::size_t(0), prepared_neigh_types.size()));
+        std::vector<int> segment_offsets(
+            static_cast<std::size_t>(num_receivers)
+                *(static_cast<std::size_t>(num_active_types)+1), 0);
+        std::vector<int> segment_edges(prepared_neigh_types.size());
+        std::vector<int> r0_edge_types(prepared_neigh_types.size());
+        for (int receiver=0; receiver<num_receivers; ++receiver) {
+            const int begin = execution_receiver_offsets_host.at(
+                static_cast<std::size_t>(receiver));
+            const int end = begin+prepared_num_neigh[receiver];
+            const int receiver_type = host_type_to_active(
+                prepared_node_types[receiver]);
+            const std::size_t base = static_cast<std::size_t>(receiver)
+                *(static_cast<std::size_t>(num_active_types)+1);
+            for (int edge=begin; edge<end; ++edge) {
+                const int neighbor_type = host_type_to_active(
+                    prepared_neigh_types[edge]);
+                segment_offsets[base+neighbor_type+1] += 1;
+                // R0 tables are materialized for ordered receiver/neighbor
+                // pairs; this differs from the symmetric density convention.
+                r0_edge_types[edge] = symmetrix::standard_r0::ordered_pair_id(
+                    receiver_type, neighbor_type, num_active_types);
+            }
+            for (int type=0; type<num_active_types; ++type)
+                segment_offsets[base+type+1] += segment_offsets[base+type];
+            std::vector<int> cursor(num_active_types);
+            for (int type=0; type<num_active_types; ++type) {
+                segment_offsets[base+type] += begin;
+                cursor[type] = segment_offsets[base+type];
+            }
+            segment_offsets[base+num_active_types] += begin;
+            for (int edge=begin; edge<end; ++edge) {
+                const int neighbor_type = host_type_to_active(
+                    prepared_neigh_types[edge]);
+                segment_edges[cursor[neighbor_type]++] = edge;
+            }
+        }
+        auto offsets_host = Kokkos::View<const int*,Kokkos::HostSpace,
+            Kokkos::MemoryUnmanaged>(segment_offsets.data(), segment_offsets.size());
+        auto edges_host = Kokkos::View<const int*,Kokkos::HostSpace,
+            Kokkos::MemoryUnmanaged>(segment_edges.data(), segment_edges.size());
+        auto r0_types_host = Kokkos::View<const int*,Kokkos::HostSpace,
+            Kokkos::MemoryUnmanaged>(r0_edge_types.data(), r0_edge_types.size());
+        Kokkos::deep_copy(
+            factorized_execution_space, execution_prepared_neighbor_offsets,
+            offsets_host);
+        Kokkos::deep_copy(
+            factorized_execution_space, execution_prepared_neighbor_edges,
+            edges_host);
+        Kokkos::deep_copy(
+            factorized_execution_space, execution_prepared_r0_edge_types,
+            r0_types_host);
+    } else if (staged_tiled) {
+        execution_prepared_edge_types = {};
+        execution_prepared_r0_edge_types = {};
+        execution_prepared_neighbor_edges = {};
+    }
+    update_factorized_schedule_accounting();
+    update_factorized_workspace_accounting();
     factorized_execution_space.fence("Execution R1 explicit graph preparation");
+    if (direct_foundation_pipeline_enabled)
+        ensure_execution_result_capacity(
+            num_receivers, num_feature_nodes,
+            static_cast<int>(prepared_neigh_indices.size()));
     factorized_preparation_fence_count += 1;
     if (factorized_graph_device_replacement_count
             == graph_replacements_before)
@@ -1101,20 +917,181 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(
 
     execution_prepared_receiver_feature_indices_host =
         prepared_receiver_feature_indices;
+    execution_receiver_feature_rows_identity = true;
+    for (std::size_t node=0; node<prepared_receiver_feature_indices.size(); ++node)
+        if (prepared_receiver_feature_indices[node] != static_cast<int>(node)) {
+            execution_receiver_feature_rows_identity = false;
+            break;
+        }
     execution_prepared_node_types_host = prepared_node_types;
     execution_prepared_feature_types_host = prepared_feature_types;
     execution_prepared_num_neigh_host = prepared_num_neigh;
     execution_prepared_neigh_indices_host = prepared_neigh_indices;
     execution_prepared_neigh_types_host = prepared_neigh_types;
     execution_prepared_num_feature_nodes = num_feature_nodes;
+    execution_prepared_owned_receivers = requested_num_receivers;
     factorized_graph_generation_counter += 1;
     if (factorized_graph_generation_counter == 0)
         factorized_graph_generation_counter += 1;
     factorized_prepared_graph_generation = factorized_graph_generation_counter;
+    prepare_foundation_pipeline_graph_state();
+    factorized_prepared_graph_staged_tiled = staged_tiled;
     factorized_prepared_graph_count += 1;
     factorized_last_graph_prepare_ms = std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-start).count();
     return factorized_prepared_graph_generation;
+}
+
+template <typename Precision>
+bool MACEKokkos<Precision>::alchemical_weights_active() const
+{
+    return alchemical_node_weights.extent(0) != 0
+        || alchemical_edge_weights.extent(0) != 0;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::validate_alchemical_execution() const
+{
+    if (metal_r0_module_ready() || metal_r1_module_ready()
+        || metal_m0_module_ready() || metal_m1_module_ready())
+        throw std::invalid_argument(
+            "Alchemical coefficients do not support Metal execution.");
+    if (!uses_direct_execution(streamed_edges))
+        throw std::invalid_argument(
+            "Alchemical coefficients require prepared direct execution.");
+    // The weights reach the stages through the packet of an admitted bundle.
+    if (direct_foundation_pipeline_enabled && !foundation_pipeline_ready())
+        throw std::invalid_argument(
+            "staged alchemical requires an admitted stage bundle");
+    if (!compact_radial_model
+        || num_interactions != 2 || single_layer_readout
+        || first_interaction_residual)
+        throw std::invalid_argument(
+            "Alchemical coefficients require a standard compact two-interaction MACE or MACEField model.");
+    if (has_field_coupling) {
+        if (!direct_foundation_pipeline_enabled || !foundation_pipeline_ready())
+            throw std::invalid_argument(
+                "Alchemical MACEField execution requires the staged foundation pipeline.");
+        if (!h1_affine_pre_linear_up())
+            throw std::invalid_argument(
+                "Alchemical MACEField execution requires the pre_linear_up H1 basis.");
+        if constexpr (!std::is_same_v<Precision, float>)
+            throw std::invalid_argument(
+                "Alchemical MACEField staged execution supports FP32 evaluators only.");
+    } else if (h1_affine_pre_linear_up()) {
+        throw std::invalid_argument(
+            "Alchemical execution does not support pre_linear_up H1 maps on non-field models.");
+    }
+    if (available_heads.size() > 1 && selected_head.empty())
+        throw std::invalid_argument(
+            "Alchemical coefficients require one selected prediction head.");
+    if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
+        throw std::invalid_argument(
+            "Alchemical coefficients do not support tiled fixed-workspace execution.");
+    if (execution_parameter_gradients_enabled || factorized_observer_enabled)
+        throw std::invalid_argument(
+            "Alchemical coefficients do not support parameter gradients or execution observers.");
+    if (!direct_foundation_pipeline_enabled) {
+        if (!r0_supports_low_memory())
+            throw std::invalid_argument(
+                "Alchemical coefficients require a state-free builtin v2 or generated R0 "
+                "operator; generic and v1 R0 execution are unsupported.");
+        if (!use_factorized_direct_inference())
+            throw std::invalid_argument(
+                "Alchemical coefficients require a loaded direct RTC artifact without fallback.");
+    }
+    if (factorized_prepared_graph_generation == 0 || factorized_schedule_dirty)
+        throw std::invalid_argument(
+            "Alchemical coefficients require a current prepared graph.");
+    // The distributed entries expand every local feature into a receiver
+    // row, so the feature count no longer records the ghost split; the owned
+    // receiver count does.
+    if (execution_prepared_owned_receivers
+            < static_cast<int>(execution_prepared_node_types.extent(0)))
+        throw std::invalid_argument(
+            "Alchemical coefficients do not support distributed prepared graphs.");
+    for (std::size_t node=0;
+         node<execution_prepared_receiver_feature_indices_host.size(); ++node)
+        if (execution_prepared_receiver_feature_indices_host[node]
+                != static_cast<int>(node))
+            throw std::invalid_argument(
+                "Alchemical coefficients require identity receiver feature indices.");
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::set_alchemical_weights(
+    const std::uint64_t graph_generation,
+    const std::span<const double> node_weights,
+    const std::span<const double> edge_weights)
+{
+    validate_model_capability(MACEModelCapability::alchemical);
+    if (graph_generation == 0
+        || graph_generation != factorized_prepared_graph_generation
+        || factorized_schedule_dirty)
+        throw std::invalid_argument(
+            "Alchemical coefficient graph token is stale; prepare the graph again.");
+    if (factorized_distributed_phase != FactorizedDistributedPhase::idle)
+        throw std::logic_error(
+            "Alchemical coefficients cannot change during a distributed evaluation.");
+    validate_alchemical_execution();
+    if (node_weights.size() != execution_prepared_node_types.extent(0)
+        || edge_weights.size() != execution_prepared_neigh_indices.extent(0))
+        throw std::invalid_argument(
+            "Alchemical coefficient extents must match the prepared nodes and edges.");
+    const auto valid_coefficient = [] (const double value) {
+        // std::isfinite can be folded to true under the core's -ffast-math.
+        static_assert(std::numeric_limits<double>::is_iec559);
+        constexpr std::uint64_t exponent = 0x7ff0000000000000ULL;
+        return (std::bit_cast<std::uint64_t>(value) & exponent) != exponent
+            && value >= 0.0;
+    };
+    if (!std::all_of(node_weights.begin(), node_weights.end(), valid_coefficient)
+        || !std::all_of(edge_weights.begin(), edge_weights.end(), valid_coefficient))
+        throw std::invalid_argument(
+            "Alchemical coefficients must be finite and nonnegative.");
+
+    // Stage both arrays before replacing either published view. Synchronous
+    // copies also protect host input lifetimes and retire preceding evaluations.
+    Kokkos::View<double*> candidate_nodes(
+        Kokkos::view_alloc("Alchemical node coefficients", Kokkos::WithoutInitializing),
+        node_weights.size());
+    Kokkos::View<double*> candidate_edges;
+    if (!edge_weights.empty())
+        candidate_edges = Kokkos::View<double*>(
+            Kokkos::view_alloc("Alchemical edge coefficients", Kokkos::WithoutInitializing),
+            edge_weights.size());
+    Kokkos::deep_copy(candidate_nodes,
+        Kokkos::View<const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+            node_weights.data(), node_weights.size()));
+    if (!edge_weights.empty())
+        Kokkos::deep_copy(candidate_edges,
+            Kokkos::View<const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+                edge_weights.data(), edge_weights.size()));
+    Kokkos::fence("Publish alchemical graph coefficients");
+    alchemical_node_weights = std::move(candidate_nodes);
+    alchemical_edge_weights = std::move(candidate_edges);
+    // The gathered stream holds the previous coefficients: the next walk
+    // re-gathers them instead of serving this update stale.
+    foundation_pipeline_active_stream_valid = false;
+    invalidate_factorized_operator_benchmark();
+    factorized_completed_evaluation_epoch = 0;
+    factorized_completed_evaluation_graph_generation = 0;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::clear_alchemical_weights()
+{
+    if (!alchemical_weights_active())
+        return;
+    factorized_execution_space.fence("Clear alchemical graph coefficients");
+    alchemical_node_weights = {};
+    alchemical_edge_weights = {};
+    foundation_pipeline_edge_weights = {};
+    foundation_pipeline_node_weights = {};
+    foundation_pipeline_active_stream_valid = false;
+    invalidate_factorized_operator_benchmark();
+    factorized_completed_evaluation_epoch = 0;
+    factorized_completed_evaluation_graph_generation = 0;
 }
 
 template <typename Precision>
@@ -1125,9 +1102,11 @@ void MACEKokkos<Precision>::prepare_single_layer_tiled_workspace(
         return;
     const int capacity = std::min(
         num_receivers, single_layer_workspace_receiver_limit);
-    if (capacity <= 0)
-        throw std::invalid_argument(
-            "Single-layer tiled execution requires at least one receiver.");
+    if (num_receivers == 0) {
+        single_layer_workspace_active_capacity = 0;
+        single_layer_workspace_active_edge_capacity = 0;
+        return;
+    }
     int edge_capacity = 0;
     for (int receiver_begin=0; receiver_begin<num_receivers;) {
         const int receiver_end = receiver_begin
@@ -1144,7 +1123,7 @@ void MACEKokkos<Precision>::prepare_single_layer_tiled_workspace(
     single_layer_workspace_active_edge_capacity = edge_capacity;
 
     const std::size_t precision_per_receiver =
-        (static_cast<std::size_t>(num_lm)
+        (2*static_cast<std::size_t>(num_lm)
          +2*static_cast<std::size_t>(num_LM)+1)
         *static_cast<std::size_t>(num_channels);
     single_layer_workspace_receiver_bytes = checked_workspace_sum(
@@ -1226,6 +1205,7 @@ void MACEKokkos<Precision>::prepare_single_layer_tiled_workspace(
     standard_r0_density_state = {};
     mh0_a0_scale_adjoint = {};
     single_layer_workspace_a0 = {};
+    single_layer_workspace_a0_adjoint = {};
     single_layer_workspace_equivariant_a = {};
     single_layer_workspace_equivariant_b = {};
     single_layer_workspace_m1 = {};
@@ -1250,6 +1230,15 @@ void MACEKokkos<Precision>::prepare_single_layer_tiled_workspace(
             capacity, num_lm, num_channels);
     offset += checked_workspace_product(
         "single-layer A0 slot",
+        {static_cast<std::size_t>(capacity), static_cast<std::size_t>(num_lm),
+         static_cast<std::size_t>(num_channels), sizeof(Precision)});
+    single_layer_workspace_a0_adjoint = make_tracked_workspace_alias<
+        decltype(single_layer_workspace_a0_adjoint)>(
+            single_layer_workspace_arena,
+            reinterpret_cast<Precision*>(raw+offset),
+            capacity, num_lm, num_channels);
+    offset += checked_workspace_product(
+        "single-layer A0 adjoint slot",
         {static_cast<std::size_t>(capacity), static_cast<std::size_t>(num_lm),
          static_cast<std::size_t>(num_channels), sizeof(Precision)});
     single_layer_workspace_equivariant_a = make_tracked_workspace_alias<
@@ -1323,6 +1312,8 @@ void MACEKokkos<Precision>::bind_single_layer_tiled_workspace_batch(
         std::size_t(0), static_cast<std::size_t>(active_receivers));
     A0 = Kokkos::subview(
         single_layer_workspace_a0, rows, Kokkos::ALL, Kokkos::ALL);
+    A0_adj = Kokkos::subview(
+        single_layer_workspace_a0_adjoint, rows, Kokkos::ALL, Kokkos::ALL);
     M0 = Kokkos::subview(
         single_layer_workspace_equivariant_a,
         rows, Kokkos::ALL, Kokkos::ALL);
@@ -1336,7 +1327,6 @@ void MACEKokkos<Precision>::bind_single_layer_tiled_workspace_batch(
     streamed_first_neigh = Kokkos::subview(
         single_layer_workspace_first_neigh, rows);
 
-    A0_adj = {};
     M0_adj = {};
     H1_adj = {};
     M1_adj = {};
@@ -1357,9 +1347,41 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
         return;
     const int capacity = std::min(
         num_receivers, dual_layer_workspace_receiver_limit);
-    if (capacity <= 0)
-        throw std::invalid_argument(
-            "Dual-layer tiled execution requires at least one receiver.");
+    const auto channels = static_cast<std::size_t>(num_channels);
+    const std::size_t graph_elements = checked_workspace_product(
+        "dual-layer graph H1 state",
+        {static_cast<std::size_t>(num_feature_nodes),
+         static_cast<std::size_t>(num_LM), channels});
+    const auto graph_view_fits = [&] (const auto& view) {
+        return view.size() >= graph_elements
+            && view.extent_int(1) == num_LM
+            && view.extent_int(2) == num_channels;
+    };
+    const bool graph_state_fits = graph_view_fits(dual_layer_graph_h1)
+        && graph_view_fits(dual_layer_graph_h1_adjoint);
+    if (!graph_state_fits) {
+        factorized_execution_space.fence("Replace graph-sized tiled state");
+        dual_layer_graph_h1 = decltype(dual_layer_graph_h1)(
+            Kokkos::view_alloc(
+                "Dual-layer graph H1", Kokkos::WithoutInitializing),
+            num_feature_nodes, num_LM, num_channels);
+        dual_layer_graph_h1_adjoint = decltype(dual_layer_graph_h1_adjoint)(
+            Kokkos::view_alloc(
+                "Dual-layer graph H1 adjoint", Kokkos::WithoutInitializing),
+            num_feature_nodes, num_LM, num_channels);
+    }
+    if (A1_inverse_scale.extent(0) > static_cast<std::size_t>(capacity)) {
+        factorized_execution_space.fence("Release oversized A1 scale workspace");
+        A1_inverse_scale = {};
+        a1_scale_factors_ready = false;
+    }
+    // Format-4 affine state covers the feature graph even on ghost-only ranks.
+    ensure_h1_affine_capacity(capacity, num_feature_nodes);
+    if (num_receivers == 0) {
+        dual_layer_workspace_active_capacity = 0;
+        dual_layer_workspace_active_edge_capacity = 0;
+        return;
+    }
     int edge_capacity = 0;
     for (int receiver_begin=0; receiver_begin<num_receivers;) {
         const int receiver_end = receiver_begin
@@ -1378,7 +1400,6 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
     dual_layer_workspace_planned_edge_capacity = std::max(
         dual_layer_workspace_planned_edge_capacity, edge_capacity);
 
-    const std::size_t channels = static_cast<std::size_t>(num_channels);
     const std::size_t receivers = static_cast<std::size_t>(capacity);
     const std::size_t a_slot_elements = checked_workspace_product(
         "dual-layer A slot", {receivers, static_cast<std::size_t>(num_lm), channels});
@@ -1395,7 +1416,7 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
         "dual-layer precision slots",
         {checked_workspace_sum(
              "dual-layer precision slots",
-             {a_slot_elements, std::size_t(2)*equivariant_elements,
+             {std::size_t(4)*a_slot_elements, std::size_t(2)*equivariant_elements,
               phi_elements, m1_elements}),
          sizeof(Precision)});
     const std::size_t double_offset = checked_workspace_align_up(
@@ -1423,16 +1444,6 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
               std::size_t(3)*sizeof(double), geometry_bytes_per_edge,
               sizeof(double), std::size_t(2)*sizeof(int)})});
 
-    const std::size_t graph_elements = checked_workspace_product(
-        "dual-layer graph H1 state",
-        {static_cast<std::size_t>(num_feature_nodes),
-         static_cast<std::size_t>(num_LM), channels});
-    const bool graph_state_fits =
-        dual_layer_graph_h1.size() >= graph_elements
-        && dual_layer_graph_h1_adjoint.size() >= graph_elements;
-    // m0_composite keeps the receiver scalar M0 block and the direct scalar
-    // adjoint between the tiled phases (outside the shared arena).
-    ensure_h1_affine_capacity(capacity, num_feature_nodes);
     const bool arena_fits = dual_layer_workspace_arena.data() != nullptr
         && dual_layer_workspace_planned_capacity >= capacity;
     const bool edge_receiver_fits = dual_layer_edge_local_receivers.extent(0)
@@ -1466,9 +1477,11 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
 
     if (!arena_fits) {
         dual_layer_workspace_a0 = {};
+        dual_layer_workspace_a0_adjoint = {};
         dual_layer_workspace_equivariant_a = {};
         dual_layer_workspace_equivariant_b = {};
         dual_layer_workspace_a1 = {};
+        dual_layer_workspace_a1_adjoint = {};
         dual_layer_workspace_phi1 = {};
         dual_layer_workspace_m1 = {};
         dual_layer_workspace_h2 = {};
@@ -1490,9 +1503,23 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
             decltype(dual_layer_workspace_a0)>(
                 dual_layer_workspace_arena, a_slot,
                 capacity, num_lm, num_channels);
+        offset += a_slot_elements*sizeof(Precision);
+        dual_layer_workspace_a0_adjoint = make_tracked_workspace_alias<
+            decltype(dual_layer_workspace_a0_adjoint)>(
+                dual_layer_workspace_arena,
+                reinterpret_cast<Precision*>(raw+offset),
+                capacity, num_lm, num_channels);
+        offset += a_slot_elements*sizeof(Precision);
         dual_layer_workspace_a1 = make_tracked_workspace_alias<
             decltype(dual_layer_workspace_a1)>(
-                dual_layer_workspace_arena, a_slot,
+                dual_layer_workspace_arena,
+                reinterpret_cast<Precision*>(raw+offset),
+                capacity, num_lm, num_channels);
+        offset += a_slot_elements*sizeof(Precision);
+        dual_layer_workspace_a1_adjoint = make_tracked_workspace_alias<
+            decltype(dual_layer_workspace_a1_adjoint)>(
+                dual_layer_workspace_arena,
+                reinterpret_cast<Precision*>(raw+offset),
                 capacity, num_lm, num_channels);
         offset += a_slot_elements*sizeof(Precision);
         dual_layer_workspace_equivariant_a = make_tracked_workspace_alias<
@@ -1547,16 +1574,6 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
         dual_layer_workspace_planned_capacity = capacity;
         dual_layer_workspace_payload_bytes = required_bytes;
     }
-    if (!graph_state_fits) {
-        dual_layer_graph_h1 = decltype(dual_layer_graph_h1)(
-            Kokkos::view_alloc(
-                "Dual-layer graph H1", Kokkos::WithoutInitializing),
-            num_feature_nodes, num_LM, num_channels);
-        dual_layer_graph_h1_adjoint = decltype(dual_layer_graph_h1_adjoint)(
-            Kokkos::view_alloc(
-                "Dual-layer graph H1 adjoint", Kokkos::WithoutInitializing),
-            num_feature_nodes, num_LM, num_channels);
-    }
     if (!edge_receiver_fits) {
         dual_layer_edge_local_receivers = Kokkos::View<int*>(
             Kokkos::view_alloc(
@@ -1580,6 +1597,9 @@ void MACEKokkos<Precision>::bind_dual_layer_phase1_workspace(
         std::size_t(0), static_cast<std::size_t>(receiver_count));
     A0 = Kokkos::subview(
         dual_layer_workspace_a0, local_rows, Kokkos::ALL, Kokkos::ALL);
+    A0_adj = Kokkos::subview(
+        dual_layer_workspace_a0_adjoint,
+        local_rows, Kokkos::ALL, Kokkos::ALL);
     M0 = Kokkos::subview(
         dual_layer_workspace_equivariant_a,
         local_rows, Kokkos::ALL, Kokkos::ALL);
@@ -1591,7 +1611,6 @@ void MACEKokkos<Precision>::bind_dual_layer_phase1_workspace(
         dual_layer_workspace_density_a0, local_rows);
     streamed_first_neigh = Kokkos::subview(
         dual_layer_workspace_first_neigh, local_rows);
-    A0_adj = {};
     M0_adj = {};
 }
 
@@ -1607,6 +1626,9 @@ void MACEKokkos<Precision>::bind_dual_layer_phase2_workspace(
         std::size_t(0), static_cast<std::size_t>(receiver_count));
     A1 = Kokkos::subview(
         dual_layer_workspace_a1, local_rows, Kokkos::ALL, Kokkos::ALL);
+    A1_adj = Kokkos::subview(
+        dual_layer_workspace_a1_adjoint,
+        local_rows, Kokkos::ALL, Kokkos::ALL);
     Phi1 = Kokkos::subview(
         dual_layer_workspace_phi1, local_rows, Kokkos::ALL, Kokkos::ALL);
     M1 = Kokkos::subview(
@@ -1622,8 +1644,7 @@ void MACEKokkos<Precision>::bind_dual_layer_phase2_workspace(
     M0 = {};
     streamed_first_neigh = Kokkos::subview(
         dual_layer_workspace_first_neigh, local_rows);
-    A1_adj = {};
-    A1_inverse_scale = {};
+    // A1_inverse_scale keeps its tile-capacity storage: the next tile refills it.
     a1_scale_factors_ready = false;
     dPhi1 = {};
     M1_adj = {};
@@ -1861,12 +1882,12 @@ void MACEKokkos<Precision>::prepare_single_layer_tiled_geometry(
                         for (int component=0; component<3; ++component) {
                             double reference;
                             if (shift_geometry) {
-                                reference = reference_positions(3*source+component)
-                                    -reference_positions(3*receiver+component);
-                                for (int lattice=0; lattice<3; ++lattice)
-                                    reference += static_cast<double>(
-                                        shifts(reference_offset+lattice))
-                                        *cell(3*lattice+component);
+                                reference = symmetrix::execution::
+                                    shift_reference_component(
+                                        reference_positions, shifts, cell,
+                                        source, receiver,
+                                        static_cast<int>(reference_offset),
+                                        component);
                             } else {
                                 reference = reference_xyz(
                                     reference_offset+component);
@@ -1942,7 +1963,7 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
     if (factorized_distributed_phase != FactorizedDistributedPhase::idle)
         throw std::logic_error(
             "A prepared factorized graph cannot change during a distributed evaluation.");
-    if (!mace_uses_direct_execution(streamed_edges))
+    if (!uses_direct_execution(streamed_edges))
         throw std::invalid_argument(
             "Native periodic graph construction requires streamed_edges='direct'.");
     if (positions.size()%3 != 0
@@ -1975,14 +1996,16 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
             select_low_memory_policy_for_graph(
                 num_nodes, num_nodes, counted_graph.num_edges,
                 std::span<const int>(
-                    counted_num_neigh.data(), counted_num_neigh.extent(0)));
+                    counted_num_neigh.data(), counted_num_neigh.extent(0)),
+                true);
             graph_replacements_before =
                 factorized_graph_device_replacement_count;
             reserve_factorized_graph_device_capacity(
                 num_nodes, num_nodes,
                 static_cast<int>(counted_graph.num_edges), 0, 0);
             const bool shift_geometry = single_layer_tiled_plan_active
-                || dual_layer_tiled_plan_active;
+                || dual_layer_tiled_plan_active
+                || foundation_pipeline_tiled_plan_active;
             reserve_prepared_geometry_state_capacity(
                 node_types.size(), counted_graph.num_edges, shift_geometry);
             if (counted_graph.num_edges == 0) {
@@ -2058,10 +2081,33 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
 
     const bool fixed_workspace_tiled = single_layer_tiled_plan_active
         || dual_layer_tiled_plan_active;
+    const bool staged_tiled = foundation_pipeline_tiled_plan_active;
+    // The staged tiled walk rebuilds each tile's edge geometry from the
+    // reference positions and the shift codes, so it keeps shift geometry.
+    const bool shift_geometry = fixed_workspace_tiled || staged_tiled;
+#ifdef KOKKOS_ENABLE_CUDA
+    const bool prepared_r1_admitted = direct_foundation_enabled
+        && std::is_same_v<Precision,float>
+        && num_nodes == static_cast<int>(node_types.size())
+        && num_channels == 128
+        && l_max == 3
+        && L_max == 1
+        && !single_layer_readout
+        && !fixed_workspace_tiled
+        && !staged_tiled
+        && !use_receiver_local_phi1()
+        && !use_channel_tiled_phi1()
+        && edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;
+#else
+    const bool prepared_r1_admitted = false;
+#endif
     const bool source_schedule_required = !single_layer_readout
-        && !dual_layer_tiled_plan_active;
+        && !dual_layer_tiled_plan_active
+        && !staged_tiled;
     if (A0_scaled && r0_supports_low_memory()
         && !fixed_workspace_tiled
+        && !(direct_foundation_pipeline_enabled
+            && foundation_pipeline_ready())
         && standard_r0_density_state.extent(0)
             != static_cast<std::size_t>(num_nodes))
         Kokkos::realloc(standard_r0_density_state, num_nodes);
@@ -2082,8 +2128,27 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
         execution_prepared_num_neigh_storage, node_types.size());
     execution_prepared_neigh_indices = active_prefix(
         execution_prepared_neigh_indices_storage, graph.num_edges);
+    execution_prepared_r1_pair_types = {};
+    execution_prepared_r1_active = {};
+    execution_prepared_r1_spline_intervals = {};
+    execution_prepared_r1_local_coordinates = {};
+    if (prepared_r1_admitted) {
+        execution_prepared_r1_pair_types = active_prefix(
+            execution_prepared_r1_pair_types_storage, graph.num_edges);
+        execution_prepared_r1_active = active_prefix(
+            execution_prepared_r1_active_storage, graph.num_edges);
+        execution_prepared_r1_spline_intervals = active_prefix(
+            execution_prepared_r1_spline_intervals_storage, graph.num_edges);
+        execution_prepared_r1_local_coordinates = Kokkos::subview(
+            execution_prepared_r1_local_coordinates_storage,
+            Kokkos::make_pair(std::size_t(0), graph.num_edges));
+    }
     if (fixed_workspace_tiled) {
         execution_prepared_neigh_types = {};
+        execution_prepared_edge_types = {};
+        execution_prepared_r0_edge_types = {};
+        execution_prepared_neighbor_offsets = {};
+        execution_prepared_neighbor_edges = {};
         execution_edge_receivers = {};
         execution_direct_source_offsets = {};
         execution_direct_source_edges = {};
@@ -2091,6 +2156,25 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
     } else {
         execution_prepared_neigh_types = active_prefix(
             execution_prepared_neigh_types_storage, graph.num_edges);
+        if (staged_tiled) {
+            // The staged tiled walk skips the R0 segment table's fill below,
+            // so its graph leaves the offsets unbound as well.
+            execution_prepared_neighbor_offsets = {};
+            execution_prepared_edge_types = {};
+            execution_prepared_r0_edge_types = {};
+            execution_prepared_neighbor_edges = {};
+        } else {
+            execution_prepared_neighbor_offsets = active_prefix(
+                execution_prepared_neighbor_offsets_storage,
+                static_cast<std::size_t>(num_nodes)
+                    *(static_cast<std::size_t>(num_active_types)+1));
+            execution_prepared_edge_types = active_prefix(
+                execution_prepared_edge_types_storage, graph.num_edges);
+            execution_prepared_r0_edge_types = active_prefix(
+                execution_prepared_r0_edge_types_storage, graph.num_edges);
+            execution_prepared_neighbor_edges = active_prefix(
+                execution_prepared_neighbor_edges_storage, graph.num_edges);
+        }
         execution_edge_receivers = active_prefix(
             execution_edge_receivers_storage, graph.num_edges);
         if (source_schedule_required) {
@@ -2113,6 +2197,83 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
     Kokkos::deep_copy(
         factorized_execution_space, execution_prepared_num_neigh,
         graph.num_neigh);
+    const auto host_sources = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), graph.sources);
+    const auto host_type_to_active = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), type_to_active);
+    if (prepared_r1_admitted) {
+        std::vector<int> r1_pair_types(num_edges);
+        for (int receiver=0; receiver<num_nodes; ++receiver) {
+            const int begin = receiver_offsets[receiver];
+            const int end = begin+prepared_num_neigh[receiver];
+            const int receiver_type = host_type_to_active(
+                prepared_node_types[receiver]);
+            for (int edge=begin; edge<end; ++edge) {
+                const int neighbor_type = host_type_to_active(
+                    prepared_node_types[host_sources(edge)]);
+                const int lower = std::min(receiver_type, neighbor_type);
+                const int upper = std::max(receiver_type, neighbor_type);
+                r1_pair_types[edge] = lower
+                    * (2*num_active_types-lower-1)/2 + upper;
+            }
+        }
+        auto r1_pair_types_host = Kokkos::View<const int*,Kokkos::HostSpace,
+            Kokkos::MemoryUnmanaged>(
+                r1_pair_types.data(), r1_pair_types.size());
+        Kokkos::deep_copy(
+            factorized_execution_space, execution_prepared_r1_pair_types,
+            r1_pair_types_host);
+    }
+    if (!fixed_workspace_tiled && !staged_tiled) {
+        std::vector<int> segment_offsets(
+            static_cast<std::size_t>(num_nodes)
+                *(static_cast<std::size_t>(num_active_types)+1), 0);
+        std::vector<int> segment_edges(num_edges);
+        std::vector<int> r0_edge_types(num_edges);
+        for (int receiver=0; receiver<num_nodes; ++receiver) {
+            const int begin = receiver_offsets[receiver];
+            const int end = begin+prepared_num_neigh[receiver];
+            const int receiver_type = host_type_to_active(
+                prepared_node_types[receiver]);
+            const std::size_t base = static_cast<std::size_t>(receiver)
+                *(static_cast<std::size_t>(num_active_types)+1);
+            for (int edge=begin; edge<end; ++edge) {
+                const int neighbor_type = host_type_to_active(
+                    prepared_node_types[host_sources(edge)]);
+                segment_offsets[base+neighbor_type+1] += 1;
+                r0_edge_types[edge] = symmetrix::standard_r0::ordered_pair_id(
+                    receiver_type, neighbor_type, num_active_types);
+            }
+            for (int type=0; type<num_active_types; ++type)
+                segment_offsets[base+type+1] += segment_offsets[base+type];
+            std::vector<int> cursor(num_active_types);
+            for (int type=0; type<num_active_types; ++type) {
+                segment_offsets[base+type] += begin;
+                cursor[type] = segment_offsets[base+type];
+            }
+            segment_offsets[base+num_active_types] += begin;
+            for (int edge=begin; edge<end; ++edge) {
+                const int neighbor_type = host_type_to_active(
+                    prepared_node_types[host_sources(edge)]);
+                segment_edges[cursor[neighbor_type]++] = edge;
+            }
+        }
+        auto offsets_host = Kokkos::View<const int*,Kokkos::HostSpace,
+            Kokkos::MemoryUnmanaged>(segment_offsets.data(), segment_offsets.size());
+        auto edges_host = Kokkos::View<const int*,Kokkos::HostSpace,
+            Kokkos::MemoryUnmanaged>(segment_edges.data(), segment_edges.size());
+        auto r0_types_host = Kokkos::View<const int*,Kokkos::HostSpace,
+            Kokkos::MemoryUnmanaged>(r0_edge_types.data(), r0_edge_types.size());
+        Kokkos::deep_copy(
+            factorized_execution_space, execution_prepared_neighbor_offsets,
+            offsets_host);
+        Kokkos::deep_copy(
+            factorized_execution_space, execution_prepared_neighbor_edges,
+            edges_host);
+        Kokkos::deep_copy(
+            factorized_execution_space, execution_prepared_r0_edge_types,
+            r0_types_host);
+    }
     if (!fixed_workspace_tiled) {
         Kokkos::deep_copy(
             factorized_execution_space, streamed_first_neigh,
@@ -2208,10 +2369,7 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
     execution_schedule_num_feature_nodes = num_nodes;
     execution_prepared_num_feature_nodes = num_nodes;
     execution_schedule_num_chunks = num_chunks;
-    factorized_schedule_bytes = sizeof(int)*(
-        execution_direct_source_offsets.size()
-        +execution_direct_source_edges.size()+execution_edge_receivers.size()
-        +streamed_first_neigh.size());
+    update_factorized_schedule_accounting();
     if (dual_layer_tiled_plan_active) {
         prepare_dual_layer_tile_source_schedule_device(
             num_nodes, num_nodes, num_edges);
@@ -2227,9 +2385,9 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
 
     reserve_execution_geometry_workspace(num_edges);
     reserve_prepared_geometry_state_capacity(
-        node_types.size(), graph.num_edges, fixed_workspace_tiled);
+        node_types.size(), graph.num_edges, shift_geometry);
     const auto reference_positions = execution_prepared_reference_positions;
-    if (fixed_workspace_tiled) {
+    if (shift_geometry) {
         const auto positions_host = Kokkos::View<
             const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
                 positions.data(), positions.size());
@@ -2291,22 +2449,53 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
 
     factorized_execution_space.fence(
         "Native periodic factorized graph preparation");
+    if (direct_foundation_pipeline_enabled)
+        ensure_execution_result_capacity(
+            static_cast<int>(node_types.size()),
+            static_cast<int>(node_types.size()), graph.num_edges);
     factorized_preparation_fence_count += 1;
     if (factorized_graph_device_replacement_count == graph_replacements_before)
         factorized_graph_device_update_count += 1;
+    if (direct_foundation_pipeline_enabled) {
+        execution_prepared_feature_types = execution_prepared_node_types;
+        execution_prepared_feature_types_host = prepared_node_types;
+        // A full-local periodic graph owns every receiver row: recording the
+        // owned count keeps the staged distributed-entries refusal armed only
+        // for graphs that carry ghost rows beyond the owned receivers.
+        execution_prepared_owned_receivers =
+            static_cast<int>(node_types.size());
+        // Full-local periodic graphs are their own receiver permutation.
+        // Candidate admission and row-map preparation read the shared
+        // permutation state explicitly, so the identity permutation is made
+        // concrete under the pipeline; B keeps the empty-means-identity
+        // convention.
+        std::vector<int> identity_receiver_features(node_types.size());
+        std::iota(identity_receiver_features.begin(),
+            identity_receiver_features.end(), 0);
+        copy_int_prefix(
+            factorized_execution_space,
+            execution_prepared_receiver_feature_indices_storage,
+            execution_prepared_receiver_feature_indices,
+            identity_receiver_features);
+        execution_prepared_receiver_feature_indices_host =
+            identity_receiver_features;
+    }
     factorized_graph_generation_counter += 1;
     if (factorized_graph_generation_counter == 0)
         factorized_graph_generation_counter += 1;
     factorized_prepared_graph_generation = factorized_graph_generation_counter;
+    prepare_foundation_pipeline_graph_state();
+    factorized_prepared_graph_staged_tiled = staged_tiled;
     factorized_prepared_geometry_graph_generation =
         factorized_prepared_graph_generation;
-    factorized_prepared_geometry_fractional = !fixed_workspace_tiled;
-    factorized_prepared_geometry_uses_shifts = fixed_workspace_tiled;
+    factorized_prepared_geometry_fractional = !shift_geometry;
+    factorized_prepared_geometry_uses_shifts = shift_geometry;
+    factorized_prepared_geometry_segmented = false;
     factorized_prepared_graph_count += 1;
     factorized_fractional_geometry_preparation_count += 1;
     factorized_fractional_geometry_initialization_bytes +=
         sizeof(double)*(3*node_types.size()+18)
-        +(fixed_workspace_tiled
+        +(shift_geometry
             ? sizeof(int)*3*graph.num_edges
             : sizeof(double)*3*graph.num_edges)
         +3*sizeof(int);
@@ -2564,6 +2753,181 @@ void MACEKokkos<Precision>::prepare_factorized_geometry(
     factorized_prepared_geometry_graph_generation = graph_generation;
     factorized_prepared_geometry_fractional = false;
     factorized_prepared_geometry_uses_shifts = false;
+    factorized_prepared_geometry_segmented = false;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::update_factorized_reference_geometry(
+    const std::uint64_t graph_generation,
+    const std::span<const double> reference_positions,
+    const std::span<const double> reference_xyz)
+{
+    if (graph_generation == 0
+        || graph_generation != factorized_prepared_graph_generation
+        || graph_generation != factorized_prepared_geometry_graph_generation
+        || factorized_schedule_dirty
+        || factorized_prepared_geometry_fractional
+        || factorized_prepared_geometry_uses_shifts
+        || factorized_prepared_geometry_segmented)
+        throw std::invalid_argument(
+            "Reference geometry update requires current Cartesian geometry tokens.");
+    if (reference_positions.size()
+            != execution_prepared_reference_positions.extent(0)
+        || reference_xyz.size() != execution_prepared_reference_xyz.extent(0))
+        throw std::invalid_argument(
+            "Reference geometry update extents are inconsistent.");
+    if (!std::all_of(
+            reference_positions.begin(), reference_positions.end(),
+            [] (const double value) { return std::isfinite(value); })
+        || !std::all_of(
+            reference_xyz.begin(), reference_xyz.end(),
+            [] (const double value) { return std::isfinite(value); }))
+        throw std::invalid_argument(
+            "Reference geometry update contains a non-finite value.");
+
+    const auto positions_host = Kokkos::View<
+        const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+            reference_positions.data(), reference_positions.size());
+    const auto xyz_host = Kokkos::View<
+        const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+            reference_xyz.data(), reference_xyz.size());
+    Kokkos::deep_copy(
+        factorized_execution_space,
+        execution_prepared_reference_positions,
+        positions_host);
+    Kokkos::deep_copy(
+        factorized_execution_space,
+        execution_prepared_reference_xyz,
+        xyz_host);
+    execution_geometry_copy_count += 2;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::prepare_factorized_segment_geometry(
+    const std::uint64_t graph_generation,
+    const std::span<const double> reference_positions,
+    const std::span<const int> edge_shifts,
+    const std::span<const double> cells)
+{
+    if (graph_generation == 0
+        || graph_generation != factorized_prepared_graph_generation
+        || graph_generation != factorized_prepared_batch_graph_generation
+        || factorized_schedule_dirty)
+        throw std::invalid_argument(
+            "Segment geometry requires current graph and batch tokens.");
+    const std::size_t num_nodes = execution_prepared_node_types.extent(0);
+    const std::size_t num_edges = execution_prepared_neigh_indices.extent(0);
+    const std::size_t batch_offset_count =
+        execution_prepared_batch_edge_offsets.extent(0);
+    if (batch_offset_count < 2)
+        throw std::invalid_argument(
+            "Segment geometry requires prepared batch edge offsets.");
+    const std::size_t graph_count = batch_offset_count-1;
+    if (reference_positions.size() != 3*num_nodes
+        || edge_shifts.size() != 3*num_edges
+        || cells.size() != 9*graph_count)
+        throw std::invalid_argument(
+            "Segment geometry extents are inconsistent.");
+    if (!std::all_of(
+            reference_positions.begin(), reference_positions.end(),
+            [] (const double value) { return std::isfinite(value); })
+        || !std::all_of(cells.begin(), cells.end(), [] (const double value) {
+            return std::isfinite(value);
+        }))
+        throw std::invalid_argument(
+            "Segment geometry contains a non-finite value.");
+    for (std::size_t graph=0; graph<graph_count; ++graph) {
+        const double* cell = cells.data()+9*graph;
+        const double determinant =
+            cell[0]*(cell[4]*cell[8]-cell[5]*cell[7])
+            -cell[1]*(cell[3]*cell[8]-cell[5]*cell[6])
+            +cell[2]*(cell[3]*cell[7]-cell[4]*cell[6]);
+        if (!std::isfinite(determinant) || determinant == 0.0)
+            throw std::invalid_argument(
+                "Segment geometry cells must be invertible.");
+    }
+
+    reserve_prepared_geometry_state_capacity(num_nodes, num_edges);
+    const auto positions_host = Kokkos::View<
+        const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+            reference_positions.data(), reference_positions.size());
+    Kokkos::deep_copy(
+        factorized_execution_space,
+        execution_prepared_reference_positions,
+        positions_host);
+    if (execution_prepared_batch_edge_shifts.extent(0) != edge_shifts.size()) {
+        execution_prepared_batch_edge_shifts = Kokkos::View<int*>(
+            Kokkos::view_alloc(
+                "MACE prepared batch edge shifts", Kokkos::WithoutInitializing),
+            edge_shifts.size());
+        factorized_geometry_state_allocation_count += 1;
+    }
+    const auto shifts_host = Kokkos::View<
+        const int*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+            edge_shifts.data(), edge_shifts.size());
+    Kokkos::deep_copy(
+        factorized_execution_space,
+        execution_prepared_batch_edge_shifts,
+        shifts_host);
+    if (execution_prepared_batch_cells.extent(0) != cells.size()) {
+        execution_prepared_batch_cells = Kokkos::View<double*>(
+            Kokkos::view_alloc(
+                "MACE prepared batch cells", Kokkos::WithoutInitializing),
+            cells.size());
+        factorized_geometry_state_allocation_count += 1;
+    }
+    const auto cells_host = Kokkos::View<
+        const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+            cells.data(), cells.size());
+    Kokkos::deep_copy(
+        factorized_execution_space, execution_prepared_batch_cells, cells_host);
+    if (execution_prepared_geometry_invalid.extent(0) != 1) {
+        execution_prepared_geometry_invalid = Kokkos::View<int*>(
+            "Execution prepared geometry invalid", 1);
+        factorized_geometry_state_allocation_count += 1;
+    }
+    factorized_execution_space.fence("Execution segment geometry preparation");
+    factorized_prepared_geometry_graph_generation = graph_generation;
+    factorized_prepared_geometry_fractional = false;
+    factorized_prepared_geometry_uses_shifts = false;
+    factorized_prepared_geometry_segmented = true;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::update_factorized_segment_cells(
+    const std::uint64_t graph_generation,
+    const std::span<const double> cells)
+{
+    if (graph_generation == 0
+        || graph_generation != factorized_prepared_graph_generation
+        || graph_generation != factorized_prepared_geometry_graph_generation
+        || factorized_schedule_dirty
+        || !factorized_prepared_geometry_segmented
+        || cells.size() != execution_prepared_batch_cells.extent(0))
+        throw std::invalid_argument(
+            "Segment cell update requires current segment geometry tokens.");
+    if (!std::all_of(cells.begin(), cells.end(), [] (const double value) {
+            return std::isfinite(value);
+        }))
+        throw std::invalid_argument(
+            "Segment cell update contains a non-finite value.");
+    for (std::size_t graph=0; graph<cells.size()/9; ++graph) {
+        const double* cell = cells.data()+9*graph;
+        const double determinant =
+            cell[0]*(cell[4]*cell[8]-cell[5]*cell[7])
+            -cell[1]*(cell[3]*cell[8]-cell[5]*cell[6])
+            +cell[2]*(cell[3]*cell[7]-cell[4]*cell[6]);
+        if (!std::isfinite(determinant) || determinant == 0.0)
+            throw std::invalid_argument(
+                "Segment cell update requires invertible cells.");
+    }
+    const auto cells_host = Kokkos::View<
+        const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+            cells.data(), cells.size());
+    Kokkos::deep_copy(
+        factorized_execution_space, execution_prepared_batch_cells, cells_host);
+    factorized_cell_update_count += 1;
+    factorized_cell_update_bytes += sizeof(double)*cells.size();
 }
 
 template <typename Precision>
@@ -2693,6 +3057,7 @@ void MACEKokkos<Precision>::prepare_factorized_shift_geometry(
     factorized_prepared_geometry_graph_generation = graph_generation;
     factorized_prepared_geometry_fractional = false;
     factorized_prepared_geometry_uses_shifts = true;
+    factorized_prepared_geometry_segmented = false;
 }
 
 template <typename Precision>
@@ -2788,7 +3153,7 @@ void MACEKokkos<Precision>::compute_prepared_factorized(
     // Match the legacy prepared entry point: even a rejected evaluation
     // invalidates any operator benchmark tied to the preceding coordinates.
     begin_factorized_production_evaluation();
-    if (!mace_uses_prepared_execution(streamed_edges))
+    if (!uses_prepared_execution(streamed_edges))
         throw std::invalid_argument(
             "An execution graph token requires streamed_edges='direct'.");
     if (graph_generation == 0
@@ -2823,6 +3188,7 @@ void MACEKokkos<Precision>::compute_prepared_factorized(
         factorized_prepared_geometry_graph_generation = 0;
         factorized_prepared_geometry_fractional = false;
         factorized_prepared_geometry_uses_shifts = false;
+        factorized_prepared_geometry_segmented = false;
         compact_edge_geometry_active =
             edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;
         try {
@@ -2852,6 +3218,52 @@ void MACEKokkos<Precision>::compute_prepared_factorized(
 
     const bool compact_geometry =
         edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;
+    if (direct_foundation_pipeline_enabled) {
+        // C evaluates from transient local uploads owned until the
+        // evaluation fence; no candidate radius/direction/xyz mirror is
+        // written or retained. The R1 candidate metadata pass is likewise
+        // skipped: the producer classifies the cutoff and packs spline
+        // metadata itself.
+        auto xyz_upload = Kokkos::View<double*>(
+            Kokkos::view_alloc(
+                "Foundation explicit xyz upload", Kokkos::WithoutInitializing),
+            xyz.size());
+        auto r_upload = Kokkos::View<double*>(
+            Kokkos::view_alloc(
+                "Foundation explicit radius upload",
+                Kokkos::WithoutInitializing),
+            r.size());
+        const auto xyz_host = Kokkos::View<
+            const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+                xyz.data(), xyz.size());
+        const auto r_host = Kokkos::View<
+            const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+                r.data(), r.size());
+        try {
+            Kokkos::deep_copy(factorized_execution_space, xyz_upload, xyz_host);
+            Kokkos::deep_copy(factorized_execution_space, r_upload, r_host);
+            execution_geometry_copy_count += 2;
+            compact_edge_geometry_active = compact_geometry;
+            compute_node_energies_forces(
+                static_cast<int>(execution_prepared_node_types.extent(0)),
+                Kokkos::View<const int*>(),
+                Kokkos::View<const int*>(),
+                Kokkos::View<const int*>(),
+                Kokkos::View<const int*>(),
+                xyz_upload,
+                r_upload,
+                graph_generation);
+        } catch (...) {
+            compact_edge_geometry_active = false;
+            const auto failure = std::current_exception();
+            factorized_execution_space.fence(
+                "Execution R1 failed evaluation host input lifetime");
+            factorized_evaluation_fence_count += 1;
+            std::rethrow_exception(failure);
+        }
+        compact_edge_geometry_active = false;
+        return;
+    }
     const auto xyz_device = execution_prepared_xyz;
     const auto direction_device = execution_prepared_unit_direction;
     const auto r_device = Kokkos::subview(
@@ -2890,6 +3302,35 @@ void MACEKokkos<Precision>::compute_prepared_factorized(
         }
         Kokkos::deep_copy(factorized_execution_space, r_device, r_host);
         execution_geometry_copy_count += 2;
+        if (execution_prepared_r1_active.extent(0) >= num_edges) {
+            const auto prepared_r1_active = execution_prepared_r1_active;
+            const auto prepared_r1_intervals = execution_prepared_r1_spline_intervals;
+            const auto prepared_r1_coordinates = execution_prepared_r1_local_coordinates;
+            const double spline_x0 = radial_1.spline_x0();
+            const double spline_h = radial_1.spline_h();
+            const int spline_intervals = radial_1.interval_count();
+            const double cutoff = r_cut;
+            Kokkos::parallel_for(
+                "MACEKokkos::prepared_r1_edge_metadata",
+                Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+                    factorized_execution_space, 0, static_cast<int>(num_edges)),
+                KOKKOS_LAMBDA (const int edge) {
+                    const double radius = r_device(edge);
+                    int interval = static_cast<int>(Kokkos::floor(
+                        (radius-spline_x0)/spline_h));
+                    double local = radius-spline_x0-spline_h*interval;
+                    if (interval < 0) {
+                        interval = 0;
+                        local = 0.0;
+                    } else if (interval >= spline_intervals) {
+                        interval = spline_intervals-1;
+                        local = spline_h;
+                    }
+                    prepared_r1_active(edge) = radius < cutoff ? 1 : 0;
+                    prepared_r1_intervals(edge) = interval;
+                    prepared_r1_coordinates(edge) = static_cast<Precision>(local);
+                });
+        }
         compact_edge_geometry_active = compact_geometry;
         compute_node_energies_forces(
             static_cast<int>(execution_prepared_node_types.extent(0)),
@@ -2917,7 +3358,7 @@ void MACEKokkos<Precision>::update_prepared_factorized_positions_geometry(
     const std::span<const double> positions)
 {
     begin_factorized_production_evaluation();
-    if (!mace_uses_prepared_execution(streamed_edges))
+    if (!uses_prepared_execution(streamed_edges))
         throw std::invalid_argument(
             "Prepared Execution R1 positions require streamed_edges='factorized'.");
     if (graph_generation == 0
@@ -2935,24 +3376,114 @@ void MACEKokkos<Precision>::update_prepared_factorized_positions_geometry(
     if (positions.size() != 3*static_cast<std::size_t>(num_nodes))
         throw std::invalid_argument(
             "Execution R1 prepared positions do not match the graph extent.");
-    if (!std::all_of(
-            positions.begin(), positions.end(),
-            [] (const double value) { return std::isfinite(value); }))
+    if (!prepared_positions_are_finite(positions))
         throw std::invalid_argument(
             "Execution R1 prepared positions contain a non-finite value.");
 
-    const auto positions_host = Kokkos::View<
-        const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
-            positions.data(), positions.size());
+    // Upload through pinned staging: the pageable source would make the copy
+    // synchronous, so the call would wait behind the queued setup kernels.
+    const auto upload_positions = [&] (const Kokkos::View<double*>& destination) {
+        auto& staging = factorized_positions_staging[
+            factorized_positions_staging_index++ % 2];
+        if (staging.extent(0) < positions.size()) {
+            factorized_execution_space.fence(
+                "Execution R1 positions staging growth");
+            Kokkos::realloc(staging, positions.size());
+        }
+        const auto staged = Kokkos::subview(
+            staging, Kokkos::make_pair(std::size_t(0), positions.size()));
+        std::memcpy(
+            staged.data(), positions.data(), positions.size()*sizeof(double));
+        Kokkos::deep_copy(factorized_execution_space, destination, staged);
+        execution_geometry_copy_count += 1;
+    };
+    if (factorized_prepared_geometry_segmented) {
+        upload_positions(execution_prepared_positions);
+        Kokkos::deep_copy(
+            factorized_execution_space, execution_prepared_geometry_invalid, 0);
+        if (direct_foundation_pipeline_enabled) {
+            // The foundation active-stream producer computes exact double
+            // segment edge geometry directly from execution_prepared_positions,
+            // shifts, and per-segment cells; skip the candidate-edge mirror.
+            factorized_prepared_geometry_update_count += 1;
+            return;
+        }
+        const auto current_positions = execution_prepared_positions;
+        const auto edge_receivers = execution_edge_receivers;
+        const auto edge_sources = execution_prepared_neigh_indices;
+        const auto shifts = execution_prepared_batch_edge_shifts;
+        const auto offsets = execution_prepared_batch_edge_offsets;
+        const auto cells = execution_prepared_batch_cells;
+        const bool compact_geometry =
+            edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;
+        auto xyz = execution_prepared_xyz;
+        auto direction = execution_prepared_unit_direction;
+        auto r = Kokkos::subview(
+            execution_prepared_r,
+            Kokkos::make_pair(std::size_t(0), std::size_t(num_edges)));
+        auto invalid = execution_prepared_geometry_invalid;
+        const double cutoff = r_cut;
+        const std::size_t graph_count = offsets.extent(0)-1;
+        Kokkos::parallel_for(
+            "MACEKokkos::prepared_segment_edge_geometry",
+            Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+                factorized_execution_space, 0, num_edges),
+            KOKKOS_LAMBDA (const int edge) {
+                std::size_t lower = 0;
+                std::size_t upper = graph_count;
+                while (lower+1 < upper) {
+                    const std::size_t middle = (lower+upper)/2;
+                    if (edge < offsets(middle))
+                        upper = middle;
+                    else
+                        lower = middle;
+                }
+                const int receiver = edge_receivers(edge);
+                const int source = edge_sources(edge);
+                double vector[3];
+                double squared_distance = 0.0;
+                for (int component=0; component<3; ++component) {
+                    double value = current_positions(3*source+component)
+                        -current_positions(3*receiver+component);
+                    for (int lattice=0; lattice<3; ++lattice)
+                        value += shifts(3*edge+lattice)
+                            *cells(9*lower+3*lattice+component);
+                    vector[component] = value;
+                    squared_distance += value*value;
+                }
+                if (!Kokkos::isfinite(squared_distance)
+                    || !(squared_distance > 0.0)) {
+                    Kokkos::atomic_add(&invalid(0), 1);
+                    if (compact_geometry) {
+                        direction(3*edge) = Precision(1);
+                        direction(3*edge+1) = Precision(0);
+                        direction(3*edge+2) = Precision(0);
+                    } else {
+                        xyz(3*edge) = cutoff;
+                        xyz(3*edge+1) = 0.0;
+                        xyz(3*edge+2) = 0.0;
+                    }
+                    r(edge) = cutoff;
+                    return;
+                }
+                const double distance = Kokkos::sqrt(squared_distance);
+                const double scale = distance >= cutoff ? cutoff/distance : 1.0;
+                for (int component=0; component<3; ++component) {
+                    if (compact_geometry)
+                        direction(3*edge+component) = static_cast<Precision>(
+                            vector[component]/distance);
+                    else
+                        xyz(3*edge+component) = scale*vector[component];
+                }
+                r(edge) = distance >= cutoff ? cutoff : distance;
+            });
+        factorized_prepared_geometry_update_count += 1;
+        return;
+    }
     if (factorized_prepared_geometry_uses_shifts)
-        Kokkos::deep_copy(
-            factorized_execution_space, execution_prepared_displacements,
-            positions_host);
+        upload_positions(execution_prepared_displacements);
     else
-        Kokkos::deep_copy(
-            factorized_execution_space, execution_prepared_positions,
-            positions_host);
-    execution_geometry_copy_count += 1;
+        upload_positions(execution_prepared_positions);
     Kokkos::deep_copy(
         factorized_execution_space, execution_prepared_geometry_invalid, 0);
 
@@ -2965,24 +3496,39 @@ void MACEKokkos<Precision>::update_prepared_factorized_positions_geometry(
     const auto pbc = execution_prepared_pbc;
     const auto edge_receivers = execution_edge_receivers;
     const auto edge_sources = execution_prepared_neigh_indices;
+    const auto prepared_node_types = execution_prepared_node_types;
+    const auto prepared_neigh_types = execution_prepared_neigh_types;
+    const auto prepared_edge_types = execution_prepared_edge_types;
+    const auto prepared_r1_pair_types = execution_prepared_r1_pair_types;
+    const auto prepared_r0_edge_types = execution_prepared_r0_edge_types;
+    const auto active_type_map = type_to_active;
+    const int active_type_count = num_active_types;
     const bool fractional_geometry = factorized_prepared_geometry_fractional;
     auto displacements = execution_prepared_displacements;
     const bool compact_geometry =
         edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;
     auto xyz = execution_prepared_xyz;
     auto direction = execution_prepared_unit_direction;
+    auto prepared_r1_active = execution_prepared_r1_active;
+    auto prepared_r1_intervals = execution_prepared_r1_spline_intervals;
+    auto prepared_r1_coordinates = execution_prepared_r1_local_coordinates;
     const bool fixed_workspace_tiled = single_layer_tiled_plan_active
         || dual_layer_tiled_plan_active;
+    const bool staged_tiled = foundation_pipeline_tiled_plan_active;
     const std::size_t geometry_edges = fixed_workspace_tiled
         ? static_cast<std::size_t>(dual_layer_tiled_plan_active
             ? dual_layer_workspace_planned_edge_capacity
             : single_layer_workspace_planned_edge_capacity)
         : static_cast<std::size_t>(num_edges);
-    auto r = Kokkos::subview(
-        execution_prepared_r,
-        Kokkos::make_pair(std::size_t(0), geometry_edges));
+    Kokkos::View<double*> r;
+    if (!direct_foundation_pipeline_enabled)
+        r = Kokkos::subview(execution_prepared_r,
+            Kokkos::make_pair(std::size_t(0), geometry_edges));
     auto invalid = execution_prepared_geometry_invalid;
     const double cutoff = r_cut;
+    const double spline_x0 = radial_1.spline_x0();
+    const double spline_h = radial_1.spline_h();
+    const int spline_intervals = radial_1.interval_count();
 
     Kokkos::parallel_for(
         "MACEKokkos::prepared_atom_displacements",
@@ -3022,7 +3568,13 @@ void MACEKokkos<Precision>::update_prepared_factorized_positions_geometry(
                 displacements(3*atom+component) = value;
             }
         });
-    if (fixed_workspace_tiled) {
+    // The foundation-active producer rebuilds exact double geometry from the
+    // retained reference vectors and wrapped displacements, so C never runs
+    // the candidate per-edge mirror kernel (edge types, unit direction,
+    // radius, xyz, R1 metadata). Displacements and the invalid marker above
+    // are the only state the producer consumes.
+    if (fixed_workspace_tiled || direct_foundation_pipeline_enabled
+        || staged_tiled) {
         factorized_prepared_geometry_update_count += 1;
         return;
     }
@@ -3033,6 +3585,30 @@ void MACEKokkos<Precision>::update_prepared_factorized_positions_geometry(
         KOKKOS_LAMBDA (const int edge) {
             const int receiver = edge_receivers(edge);
             const int source = edge_sources(edge);
+            const int receiver_type = active_type_map(
+                prepared_node_types(receiver));
+            const int neighbor_type = active_type_map(
+                prepared_neigh_types(edge));
+            if (prepared_edge_types.extent(0) > 0) {
+                prepared_edge_types(edge) = receiver_type <= neighbor_type
+                    ? receiver_type
+                        * (2*active_type_count
+                            -receiver_type-1)/2 +neighbor_type
+                    : neighbor_type*(2*active_type_count
+                            -neighbor_type-1)/2 +receiver_type;
+                prepared_r0_edge_types(edge) =
+                    symmetrix::standard_r0::ordered_pair_id(
+                        receiver_type, neighbor_type, active_type_count);
+            }
+            if (prepared_r1_pair_types.extent(0) > 0) {
+                prepared_r1_pair_types(edge) = receiver_type <= neighbor_type
+                    ? receiver_type
+                        * (2*active_type_count-receiver_type-1)/2
+                        +neighbor_type
+                    : neighbor_type
+                        * (2*active_type_count-neighbor_type-1)/2
+                        +receiver_type;
+            }
             double vector[3];
             double squared_distance = 0.0;
             for (int component=0; component<3; ++component) {
@@ -3049,6 +3625,11 @@ void MACEKokkos<Precision>::update_prepared_factorized_positions_geometry(
             }
             if (!Kokkos::isfinite(squared_distance) || !(squared_distance > 0.0)) {
                 Kokkos::atomic_add(&invalid(0), 1);
+                if (prepared_r1_active.extent(0) > 0) {
+                    prepared_r1_active(edge) = 0;
+                    prepared_r1_intervals(edge) = 0;
+                    prepared_r1_coordinates(edge) = Precision(0);
+                }
                 if (compact_geometry) {
                     direction(3*edge) = Precision(1);
                     direction(3*edge+1) = Precision(0);
@@ -3063,6 +3644,22 @@ void MACEKokkos<Precision>::update_prepared_factorized_positions_geometry(
             }
             const double distance = Kokkos::sqrt(squared_distance);
             const double scale = distance >= cutoff ? cutoff/distance : 1.0;
+            if (prepared_r1_active.extent(0) > 0) {
+                const bool active = distance < cutoff;
+                int interval = static_cast<int>(Kokkos::floor(
+                    (distance-spline_x0)/spline_h));
+                double local = distance-spline_x0-spline_h*interval;
+                if (interval < 0) {
+                    interval = 0;
+                    local = 0.0;
+                } else if (interval >= spline_intervals) {
+                    interval = spline_intervals-1;
+                    local = spline_h;
+                }
+                prepared_r1_active(edge) = active ? 1 : 0;
+                prepared_r1_intervals(edge) = interval;
+                prepared_r1_coordinates(edge) = static_cast<Precision>(local);
+            }
             for (int component=0; component<3; ++component) {
                 if (compact_geometry)
                     direction(3*edge+component) = static_cast<Precision>(
@@ -3071,6 +3668,179 @@ void MACEKokkos<Precision>::update_prepared_factorized_positions_geometry(
                     xyz(3*edge+component) = scale*vector[component];
             }
             r(edge) = distance >= cutoff ? cutoff : distance;
+        });
+    factorized_prepared_geometry_update_count += 1;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::prepare_factorized_geometry_device(
+    const std::uint64_t graph_generation,
+    Kokkos::View<const double*> reference_positions,
+    Kokkos::View<const double*> reference_xyz,
+    Kokkos::View<const double*> cell,
+    Kokkos::View<const double*> inverse_cell,
+    Kokkos::View<const int*> pbc)
+{
+    if (!direct_foundation_pipeline_enabled)
+        throw std::invalid_argument(
+            "Device prepared geometry serves the foundation pipeline only.");
+    if (graph_generation == 0
+        || graph_generation != factorized_prepared_graph_generation
+        || factorized_schedule_dirty)
+        throw std::invalid_argument(
+            "Execution R1 geometry requires the current prepared graph token.");
+    if (execution_prepared_num_feature_nodes
+        != static_cast<int>(execution_prepared_node_types.extent(0)))
+        throw std::invalid_argument(
+            "Prepared position geometry does not support distributed factorized graphs.");
+    const std::size_t num_nodes = execution_prepared_node_types.extent(0);
+    const std::size_t num_edges = execution_prepared_neigh_indices.extent(0);
+    if (reference_positions.extent(0) != 3*num_nodes
+        || reference_xyz.extent(0) != 3*num_edges
+        || cell.extent(0) != 9 || inverse_cell.extent(0) != 9
+        || pbc.extent(0) != 3)
+        throw std::invalid_argument(
+            "Execution R1 prepared geometry extents are inconsistent.");
+
+    reserve_prepared_geometry_state_capacity(num_nodes, num_edges);
+    Kokkos::deep_copy(
+        factorized_execution_space,
+        execution_prepared_reference_positions, reference_positions);
+    Kokkos::deep_copy(
+        factorized_execution_space,
+        execution_prepared_reference_xyz, reference_xyz);
+    if (execution_prepared_cell.extent(0) != cell.extent(0)) {
+        execution_prepared_cell = Kokkos::View<double*>(
+            Kokkos::view_alloc(
+                "Execution prepared cell", Kokkos::WithoutInitializing),
+            cell.extent(0));
+        execution_prepared_cell_host = Kokkos::View<double*,Kokkos::HostSpace>(
+            Kokkos::view_alloc(
+                "Execution prepared cell host", Kokkos::WithoutInitializing),
+            cell.extent(0));
+        factorized_geometry_state_allocation_count += 2;
+    }
+    if (execution_prepared_inverse_cell.extent(0) != inverse_cell.extent(0)) {
+        execution_prepared_inverse_cell = Kokkos::View<double*>(
+            Kokkos::view_alloc(
+                "Execution prepared inverse cell", Kokkos::WithoutInitializing),
+            inverse_cell.extent(0));
+        execution_prepared_inverse_cell_host =
+            Kokkos::View<double*,Kokkos::HostSpace>(
+                Kokkos::view_alloc(
+                    "Execution prepared inverse cell host",
+                    Kokkos::WithoutInitializing),
+                inverse_cell.extent(0));
+        factorized_geometry_state_allocation_count += 2;
+    }
+    const auto cell_host = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), cell);
+    const auto inverse_cell_host = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), inverse_cell);
+    Kokkos::deep_copy(execution_prepared_cell_host, cell_host);
+    Kokkos::deep_copy(execution_prepared_inverse_cell_host, inverse_cell_host);
+    Kokkos::deep_copy(
+        factorized_execution_space, execution_prepared_cell, cell);
+    Kokkos::deep_copy(
+        factorized_execution_space, execution_prepared_inverse_cell, inverse_cell);
+    if (execution_prepared_pbc.extent(0) != pbc.extent(0)) {
+        execution_prepared_pbc = Kokkos::View<int*>(
+            Kokkos::view_alloc(
+                Kokkos::WithoutInitializing, "Execution prepared pbc"),
+            pbc.extent(0));
+        factorized_geometry_state_allocation_count += 1;
+    }
+    Kokkos::deep_copy(
+        factorized_execution_space, execution_prepared_pbc, pbc);
+    if (execution_prepared_geometry_invalid.extent(0) != 1) {
+        execution_prepared_geometry_invalid = Kokkos::View<int*>(
+            "Execution prepared geometry invalid", 1);
+        factorized_geometry_state_allocation_count += 1;
+    }
+    factorized_execution_space.fence("Execution R1 device geometry preparation");
+    factorized_prepared_geometry_graph_generation = graph_generation;
+    factorized_prepared_geometry_fractional = false;
+    factorized_prepared_geometry_uses_shifts = false;
+    factorized_prepared_geometry_segmented = false;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::update_prepared_factorized_positions_geometry_device(
+    const std::uint64_t graph_generation,
+    Kokkos::View<const double*> positions)
+{
+    begin_factorized_production_evaluation();
+    if (!direct_foundation_pipeline_enabled)
+        throw std::invalid_argument(
+            "Device prepared positions serve the foundation pipeline only.");
+    if (!uses_prepared_execution(streamed_edges))
+        throw std::invalid_argument(
+            "Prepared Execution R1 positions require streamed_edges='factorized'.");
+    if (graph_generation == 0
+        || graph_generation != factorized_prepared_graph_generation
+        || graph_generation != factorized_prepared_geometry_graph_generation
+        || factorized_schedule_dirty)
+        throw std::invalid_argument(
+            "Execution R1 positions require current graph and geometry tokens.");
+    if (factorized_prepared_geometry_segmented
+        || factorized_prepared_geometry_uses_shifts)
+        throw std::invalid_argument(
+            "Device prepared positions require Cartesian non-segmented geometry.");
+    const int num_nodes = static_cast<int>(execution_prepared_node_types.extent(0));
+    if (positions.extent(0) != 3*static_cast<std::size_t>(num_nodes))
+        throw std::invalid_argument(
+            "Execution R1 prepared positions do not match the graph extent.");
+    if (count_non_finite_prepared_positions(positions, 3*num_nodes) != 0)
+        throw std::invalid_argument(
+            "Execution R1 prepared positions contain a non-finite value.");
+
+    Kokkos::deep_copy(
+        factorized_execution_space, execution_prepared_geometry_invalid, 0);
+    const auto current_positions = positions;
+    const auto reference_positions = execution_prepared_reference_positions;
+    const auto cell = execution_prepared_cell;
+    const auto inverse_cell = execution_prepared_inverse_cell;
+    const auto pbc = execution_prepared_pbc;
+    auto displacements = execution_prepared_displacements;
+    const bool fractional_geometry = factorized_prepared_geometry_fractional;
+
+    Kokkos::parallel_for(
+        "MACEKokkos::prepared_atom_displacements_device",
+        Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+            factorized_execution_space, 0, num_nodes),
+        KOKKOS_LAMBDA (const int atom) {
+            double delta[3];
+            double fractional[3];
+            for (int component=0; component<3; ++component) {
+                double reference = reference_positions(3*atom+component);
+                if (fractional_geometry) {
+                    reference = 0.0;
+                    for (int lattice=0; lattice<3; ++lattice)
+                        reference += reference_positions(3*atom+lattice)
+                            *cell(3*lattice+component);
+                }
+                delta[component] = current_positions(3*atom+component)-reference;
+            }
+            if (pbc(0) == 0 && pbc(1) == 0 && pbc(2) == 0) {
+                for (int component=0; component<3; ++component)
+                    displacements(3*atom+component) = delta[component];
+                return;
+            }
+            for (int lattice=0; lattice<3; ++lattice) {
+                fractional[lattice] = 0.0;
+                for (int component=0; component<3; ++component)
+                    fractional[lattice] +=
+                        delta[component]*inverse_cell(3*component+lattice);
+                if (pbc(lattice) != 0)
+                    fractional[lattice] -= Kokkos::floor(
+                        fractional[lattice]+0.5);
+            }
+            for (int component=0; component<3; ++component) {
+                double value = 0.0;
+                for (int lattice=0; lattice<3; ++lattice)
+                    value += fractional[lattice]*cell(3*lattice+component);
+                displacements(3*atom+component) = value;
+            }
         });
     factorized_prepared_geometry_update_count += 1;
 }
@@ -3086,11 +3856,42 @@ void MACEKokkos<Precision>::validate_prepared_factorized_positions_geometry() co
 }
 
 template <typename Precision>
+void MACEKokkos<Precision>::prepare_prepared_factorized_positions(
+    const std::span<const double> positions)
+{
+    if (factorized_prepared_graph_generation == 0)
+        throw std::invalid_argument(
+            "Execution R1 positions preparation requires a prepared graph.");
+    // Same provenance contract as the evaluation entries: clear before the
+    // refresh so a failed geometry update cannot leave it set, and publish it
+    // only after the refreshed geometry has been validated.
+    foundation_pipeline_positions_geometry_generation = 0;
+    update_prepared_factorized_positions_geometry(
+        factorized_prepared_graph_generation, positions);
+    if (!(direct_foundation_pipeline_enabled
+            && factorized_prepared_geometry_segmented)) {
+        factorized_execution_space.fence(
+            "Native prepared factorized positions preparation");
+        validate_prepared_factorized_positions_geometry();
+    }
+    foundation_pipeline_positions_geometry_generation =
+        factorized_prepared_graph_generation;
+}
+
+template <typename Precision>
 void MACEKokkos<Precision>::compute_prepared_factorized_positions(
     const std::uint64_t graph_generation,
     const std::span<const double> positions)
 {
+    // Provenance must describe the call that is running: clear the previous
+    // value before the refresh so a failed geometry update cannot leave it
+    // set for the next evaluation.
+    foundation_pipeline_positions_geometry_generation = 0;
     update_prepared_factorized_positions_geometry(graph_generation, positions);
+    // This evaluation's coordinates come from the retained reference and
+    // wrapped-displacement state refreshed above; the producer may recompute
+    // its double geometry from that state.
+    foundation_pipeline_positions_geometry_generation = graph_generation;
     const int num_nodes = static_cast<int>(execution_prepared_node_types.extent(0));
     const int num_edges = static_cast<int>(execution_prepared_neigh_indices.extent(0));
     const bool compact_geometry =
@@ -3103,9 +3904,10 @@ void MACEKokkos<Precision>::compute_prepared_factorized_positions(
             ? dual_layer_workspace_planned_edge_capacity
             : single_layer_workspace_planned_edge_capacity)
         : static_cast<std::size_t>(num_edges);
-    const auto r = Kokkos::subview(
-        execution_prepared_r,
-        Kokkos::make_pair(std::size_t(0), geometry_edges));
+    Kokkos::View<double*> r;
+    if (!direct_foundation_pipeline_enabled)
+        r = Kokkos::subview(execution_prepared_r,
+            Kokkos::make_pair(std::size_t(0), geometry_edges));
 
     compact_edge_geometry_active = compact_geometry;
     try {
@@ -3142,7 +3944,14 @@ void MACEKokkos<Precision>::compute_prepared_factorized_positions_field(
         throw std::invalid_argument(
             "Prepared MACEField electric_field contains a non-finite value.");
 
+    // Same provenance contract as the field-free positions entry.
+    foundation_pipeline_positions_geometry_generation = 0;
     update_prepared_factorized_positions_geometry(graph_generation, positions);
+    // Same provenance as the field-free positions entry: this evaluation's
+    // coordinates come from the retained reference/displacement state, so the
+    // staged producer must recompute its double geometry from that state
+    // instead of reading the prepared (packed) edge arrays as caller input.
+    foundation_pipeline_positions_geometry_generation = graph_generation;
     const std::size_t num_edges = execution_prepared_neigh_indices.extent(0);
     if (execution_prepared_electric_field.extent(0) < electric_field.size())
         Kokkos::realloc(execution_prepared_electric_field, electric_field.size());
@@ -3187,11 +3996,17 @@ void MACEKokkos<Precision>::compute_prepared_factorized_field(
     const std::span<const double> r,
     const std::span<const double> electric_field)
 {
+    // The explicit entry never inherits positions provenance: this call's
+    // coordinates are the caller's arrays. Clear before the prologue so an
+    // earlier positions entry that failed before its own reset cannot make
+    // the producer recompute geometry from the retained reference and
+    // wrapped-displacement state.
+    foundation_pipeline_positions_geometry_generation = 0;
     begin_factorized_production_evaluation();
     if (!has_field_coupling)
         throw std::invalid_argument(
             "Prepared Execution field evaluation requires field coupling.");
-    if (!mace_uses_prepared_execution(streamed_edges))
+    if (!uses_prepared_execution(streamed_edges))
         throw std::invalid_argument(
             "An execution graph token requires streamed_edges='direct' or "
             "'direct'.");
@@ -3217,10 +4032,14 @@ void MACEKokkos<Precision>::compute_prepared_factorized_field(
 
     const bool compact_geometry =
         edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;
+    // A foundation stream never allocates the candidate radius/direction/xyz
+    // mirrors (the pipeline owns its compact geometry stream), so the explicit
+    // entry stages the caller's cartesian arrays in transient buffers; the
+    // producer then classifies and packs that geometry directly instead of
+    // recomputing it from the retained reference/displacement state.
+    const bool foundation_stream = direct_foundation_pipeline_enabled;
     const auto xyz_device = execution_prepared_xyz;
     const auto direction_device = execution_prepared_unit_direction;
-    const auto r_device = Kokkos::subview(
-        execution_prepared_r, Kokkos::make_pair(std::size_t(0), r.size()));
     const auto field_device = Kokkos::subview(
         execution_prepared_electric_field,
         Kokkos::make_pair(std::size_t(0), electric_field.size()));
@@ -3233,33 +4052,55 @@ void MACEKokkos<Precision>::compute_prepared_factorized_field(
     const auto field_host = Kokkos::View<
         const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
             electric_field.data(), electric_field.size());
+    Kokkos::View<double*> explicit_xyz;
+    Kokkos::View<double*> explicit_r;
+    Kokkos::View<const double*> input_xyz;
+    Kokkos::View<const double*> input_r;
     std::vector<Precision> direction_storage;
     try {
-        if (compact_geometry) {
-            direction_storage.resize(xyz.size());
-            for (std::size_t edge=0; edge<num_edges; ++edge)
-                for (int component=0; component<3; ++component)
-                    direction_storage[3*edge+component] =
-                        static_cast<Precision>(
-                            xyz[3*edge+component]/r[edge]);
-            const auto direction_host = Kokkos::View<
-                const Precision*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
-                    direction_storage.data(), direction_storage.size());
+        if (foundation_stream) {
+            explicit_xyz = Kokkos::View<double*>(
+                "Execution explicit xyz", xyz.size());
+            explicit_r = Kokkos::View<double*>(
+                "Execution explicit radii", r.size());
             Kokkos::deep_copy(
-                factorized_execution_space,
-                Kokkos::subview(
-                    direction_device,
-                    Kokkos::make_pair(std::size_t(0), xyz.size())),
-                direction_host);
+                factorized_execution_space, explicit_xyz, xyz_host);
+            Kokkos::deep_copy(
+                factorized_execution_space, explicit_r, r_host);
+            input_xyz = explicit_xyz;
+            input_r = explicit_r;
         } else {
-            Kokkos::deep_copy(
-                factorized_execution_space,
-                Kokkos::subview(
-                    xyz_device,
-                    Kokkos::make_pair(std::size_t(0), xyz.size())),
-                xyz_host);
+            const auto r_device = Kokkos::subview(
+                execution_prepared_r,
+                Kokkos::make_pair(std::size_t(0), r.size()));
+            if (compact_geometry) {
+                direction_storage.resize(xyz.size());
+                for (std::size_t edge=0; edge<num_edges; ++edge)
+                    for (int component=0; component<3; ++component)
+                        direction_storage[3*edge+component] =
+                            static_cast<Precision>(
+                                xyz[3*edge+component]/r[edge]);
+                const auto direction_host = Kokkos::View<
+                    const Precision*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+                        direction_storage.data(), direction_storage.size());
+                Kokkos::deep_copy(
+                    factorized_execution_space,
+                    Kokkos::subview(
+                        direction_device,
+                        Kokkos::make_pair(std::size_t(0), xyz.size())),
+                    direction_host);
+            } else {
+                Kokkos::deep_copy(
+                    factorized_execution_space,
+                    Kokkos::subview(
+                        xyz_device,
+                        Kokkos::make_pair(std::size_t(0), xyz.size())),
+                    xyz_host);
+            }
+            Kokkos::deep_copy(factorized_execution_space, r_device, r_host);
+            input_xyz = xyz_device;
+            input_r = r_device;
         }
-        Kokkos::deep_copy(factorized_execution_space, r_device, r_host);
         Kokkos::deep_copy(factorized_execution_space, field_device, field_host);
         execution_geometry_copy_count += 3;
         compact_edge_geometry_active = compact_geometry;
@@ -3269,8 +4110,8 @@ void MACEKokkos<Precision>::compute_prepared_factorized_field(
             Kokkos::View<const int*>(),
             Kokkos::View<const int*>(),
             Kokkos::View<const int*>(),
-            xyz_device,
-            r_device,
+            input_xyz,
+            input_r,
             field_device,
             graph_generation);
     } catch (...) {
@@ -3294,17 +4135,17 @@ void MACEKokkos<Precision>::prepare_dual_layer_tile_source_schedule_host(
     if (!dual_layer_tiled_plan_active)
         return;
     dual_layer_source_schedule_preparation_explicit_scratch_bytes = 0;
-    if (num_receivers <= 0 || num_feature_nodes < num_receivers
+    if (num_receivers < 0 || num_feature_nodes < num_receivers
         || num_neigh.size() != static_cast<std::size_t>(num_receivers))
         throw std::invalid_argument(
             "Dual-layer tile-source schedule requires a valid distributed graph.");
     const int capacity = dual_layer_workspace_active_capacity;
-    if (capacity <= 0)
+    if (num_receivers > 0 && capacity <= 0)
         throw std::logic_error(
             "Dual-layer tile-source schedule has no receiver capacity.");
 
-    const int num_tiles = num_receivers/capacity
-        +(num_receivers%capacity != 0);
+    const int num_tiles = num_receivers == 0 ? 0
+        : num_receivers/capacity+(num_receivers%capacity != 0);
     std::vector<int> tile_segment_offsets;
     std::vector<int> segment_source_ids;
     std::vector<int> segment_edge_offsets;
@@ -3402,18 +4243,18 @@ void MACEKokkos<Precision>::prepare_dual_layer_tile_source_schedule_device(
 {
     if (!dual_layer_tiled_plan_active)
         return;
-    if (num_receivers <= 0 || num_feature_nodes < num_receivers
+    if (num_receivers < 0 || num_feature_nodes < num_receivers
         || num_edges < 0
         || execution_prepared_num_neigh.extent_int(0) != num_receivers
         || execution_prepared_neigh_indices.extent_int(0) != num_edges)
         throw std::invalid_argument(
             "Dual-layer device tile-source schedule requires a valid distributed graph.");
     const int capacity = dual_layer_workspace_active_capacity;
-    if (capacity <= 0)
+    if (num_receivers > 0 && capacity <= 0)
         throw std::logic_error(
             "Dual-layer device tile-source schedule has no receiver capacity.");
-    const int num_tiles = num_receivers/capacity
-        +(num_receivers%capacity != 0);
+    const int num_tiles = num_receivers == 0 ? 0
+        : num_receivers/capacity+(num_receivers%capacity != 0);
 
     if (execution_receiver_offsets_host.size()
             != static_cast<std::size_t>(num_receivers))
@@ -3650,6 +4491,8 @@ bool MACEKokkos<Precision>::prepare_factorized_schedule_host(
 
     if (A0_scaled && r0_supports_low_memory()
         && !single_layer_tiled_plan_active && !dual_layer_tiled_plan_active
+        && !(direct_foundation_pipeline_enabled
+            && foundation_pipeline_ready())
         && standard_r0_density_state.extent(0)
             != static_cast<std::size_t>(num_receivers))
         Kokkos::realloc(standard_r0_density_state, num_receivers);
@@ -3658,7 +4501,7 @@ bool MACEKokkos<Precision>::prepare_factorized_schedule_host(
         num_receivers, num_feature_nodes, num_edges, schedule_num_neigh);
     const bool direct_inference = factorized_direct_profile_requested()
         || (single_layer_readout
-            && mace_uses_direct_execution(streamed_edges));
+            && uses_direct_execution(streamed_edges));
     constexpr bool host_execution = std::is_same_v<
         typename Kokkos::DefaultExecutionSpace::memory_space,
         Kokkos::HostSpace>;
@@ -3685,6 +4528,7 @@ bool MACEKokkos<Precision>::prepare_factorized_schedule_host(
     auto chunk_edge_offsets = std::vector<int>(num_chunks+1, 0);
     const bool fixed_workspace_tiled = single_layer_tiled_plan_active
         || dual_layer_tiled_plan_active;
+    const bool staged_tiled = foundation_pipeline_tiled_plan_active;
     auto edge_receivers = fixed_workspace_tiled
         ? std::vector<int>() : std::vector<int>(num_edges);
     int edge = 0;
@@ -3734,7 +4578,7 @@ bool MACEKokkos<Precision>::prepare_factorized_schedule_host(
 
     auto direct_source_offsets = std::vector<int>();
     auto direct_source_edges = std::vector<int>();
-    if (!single_layer_readout && !dual_layer_tiled_plan_active) {
+    if (!single_layer_readout && !dual_layer_tiled_plan_active && !staged_tiled) {
         direct_source_offsets.assign(num_feature_nodes+1, 0);
         for (const int source : schedule_neigh_indices)
             direct_source_offsets[source+1] += 1;
@@ -3807,16 +4651,31 @@ bool MACEKokkos<Precision>::prepare_factorized_schedule_host(
         *static_cast<std::size_t>(maximum_chunk_edges)
         *static_cast<std::size_t>(factorized_max_coupling_columns);
     factorized_schedule_build_count += 1;
-    factorized_schedule_bytes = sizeof(int)*(
-        execution_source_chunk_offsets.size()+execution_source_edges.size()
-        +execution_direct_source_offsets.size()+execution_direct_source_edges.size()
-        +execution_edge_receivers.size()+streamed_first_neigh.size());
+    update_factorized_schedule_accounting();
     update_factorized_workspace_accounting();
     plan_factorized_reverse_cache();
     if (use_factorized_direct_inference() || host_single_layer)
         release_factorized_stateful_workspace();
     factorized_schedule_dirty = false;
     return true;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::update_factorized_schedule_accounting()
+{
+    factorized_schedule_bytes = sizeof(int)*(
+        execution_source_chunk_offsets.size()+execution_source_edges.size()
+        +execution_direct_source_offsets.size()+execution_direct_source_edges.size()
+        +execution_edge_receivers.size()+streamed_first_neigh.size()
+        +execution_prepared_edge_types.size()
+        +execution_prepared_r1_pair_types.size()
+        +execution_prepared_r1_active.size()
+        +execution_prepared_r1_spline_intervals.size()
+        +execution_prepared_r0_edge_types.size()
+        +execution_prepared_neighbor_offsets.size()
+        +execution_prepared_neighbor_edges.size())
+        +sizeof(Precision)*execution_prepared_r1_local_coordinates.size()
+        +dual_layer_source_schedule_bytes;
 }
 
 template <typename Precision>
@@ -3836,22 +4695,63 @@ bool MACEKokkos<Precision>::reserve_factorized_graph_device_capacity(
         num_feature_nodes, execution_planned_feature_nodes));
     const std::size_t edge_capacity = static_cast<std::size_t>(std::max(
         num_edges, execution_planned_edges));
+    // The staged tiled walk reads no direct source schedule, edge types or
+    // segmented edges, so their storage is zero and a bundle that holds it
+    // is replaced.
+    const bool staged_tiled = foundation_pipeline_tiled_plan_active;
     const std::size_t direct_offset_capacity =
-        (single_layer_readout || dual_layer_tiled_plan_active)
+        (single_layer_readout || dual_layer_tiled_plan_active || staged_tiled)
         ? 0 : feature_capacity+1;
     const std::size_t direct_edge_capacity =
-        (single_layer_readout || dual_layer_tiled_plan_active)
+        (single_layer_readout || dual_layer_tiled_plan_active || staged_tiled)
         ? 0 : edge_capacity;
-    const std::size_t source_offset_capacity = source_chunk_offset_count;
-    const std::size_t source_schedule_edge_capacity = source_edge_count;
+    // The chunked R1 source schedule is the only bundle entry sized in chunks
+    // and feature nodes rather than in receivers or edges, so it has to follow
+    // the planned capacity as well; sizing it from the active counts replaces
+    // the whole bundle on node growth inside the admitted high-water. A caller
+    // without a chunked schedule (the direct profile, and the native periodic
+    // graph reservation) passes zero and keeps zero-sized source arrays.
+    const bool chunked_source_schedule = source_chunk_offset_count > 0;
+    const std::size_t chunk_stride = static_cast<std::size_t>(
+        std::max(1, factorized_chunk_size));
+    const std::size_t planned_source_offset_capacity = chunked_source_schedule
+        ? ((receiver_capacity+chunk_stride-1)/chunk_stride)*(feature_capacity+1)
+        : 0;
+    const std::size_t source_offset_capacity = std::max(
+        source_chunk_offset_count, planned_source_offset_capacity);
+    const std::size_t source_schedule_edge_capacity = chunked_source_schedule
+        ? std::max(source_edge_count, edge_capacity) : source_edge_count;
     const bool fixed_workspace_tiled = single_layer_tiled_plan_active
         || dual_layer_tiled_plan_active;
+#ifdef KOKKOS_ENABLE_CUDA
+    const bool prepared_r1_admitted = direct_foundation_enabled
+        && std::is_same_v<Precision,float>
+        && num_receivers == num_feature_nodes
+        && num_channels == 128
+        && l_max == 3
+        && L_max == 1
+        && !single_layer_readout
+        && !fixed_workspace_tiled
+        && !staged_tiled
+        && !use_receiver_local_phi1()
+        && !use_channel_tiled_phi1()
+        && edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;
+#else
+    const bool prepared_r1_admitted = false;
+#endif
+    const std::size_t prepared_r1_edge_capacity = prepared_r1_admitted
+        ? edge_capacity : 0;
     const std::size_t receiver_offset_capacity = fixed_workspace_tiled
         ? 0 : receiver_capacity;
     const std::size_t edge_receiver_capacity = fixed_workspace_tiled
         ? 0 : edge_capacity;
     const std::size_t neighbor_type_capacity = fixed_workspace_tiled
         ? 0 : edge_capacity;
+    const std::size_t segmented_edge_capacity =
+        (fixed_workspace_tiled || staged_tiled) ? 0 : edge_capacity;
+    const std::size_t neighbor_offset_capacity =
+        (fixed_workspace_tiled || staged_tiled)
+        ? 0 : receiver_capacity*(static_cast<std::size_t>(num_active_types)+1);
 
     const bool fits =
         execution_prepared_receiver_feature_indices_storage.extent(0)
@@ -3864,6 +4764,38 @@ bool MACEKokkos<Precision>::reserve_factorized_graph_device_capacity(
             ? execution_prepared_neigh_types_storage.extent(0) == 0
             : execution_prepared_neigh_types_storage.extent(0)
                 >= neighbor_type_capacity)
+        && (segmented_edge_capacity == 0
+            ? execution_prepared_edge_types_storage.extent(0) == 0
+            : execution_prepared_edge_types_storage.extent(0)
+                >= segmented_edge_capacity)
+        && (prepared_r1_edge_capacity == 0
+            ? execution_prepared_r1_pair_types_storage.extent(0) == 0
+            : execution_prepared_r1_pair_types_storage.extent(0)
+                >= prepared_r1_edge_capacity)
+        && (prepared_r1_edge_capacity == 0
+            ? execution_prepared_r1_active_storage.extent(0) == 0
+            : execution_prepared_r1_active_storage.extent(0)
+                >= prepared_r1_edge_capacity)
+        && (prepared_r1_edge_capacity == 0
+            ? execution_prepared_r1_spline_intervals_storage.extent(0) == 0
+            : execution_prepared_r1_spline_intervals_storage.extent(0)
+                >= prepared_r1_edge_capacity)
+        && (prepared_r1_edge_capacity == 0
+            ? execution_prepared_r1_local_coordinates_storage.extent(0) == 0
+            : execution_prepared_r1_local_coordinates_storage.extent(0)
+                >= prepared_r1_edge_capacity)
+        && (segmented_edge_capacity == 0
+            ? execution_prepared_r0_edge_types_storage.extent(0) == 0
+            : execution_prepared_r0_edge_types_storage.extent(0)
+                >= segmented_edge_capacity)
+        && (neighbor_offset_capacity == 0
+            ? execution_prepared_neighbor_offsets_storage.extent(0) == 0
+            : execution_prepared_neighbor_offsets_storage.extent(0)
+                >= neighbor_offset_capacity)
+        && (segmented_edge_capacity == 0
+            ? execution_prepared_neighbor_edges_storage.extent(0) == 0
+            : execution_prepared_neighbor_edges_storage.extent(0)
+                >= segmented_edge_capacity)
         && streamed_first_neigh_storage.extent(0) >= receiver_offset_capacity
         && execution_source_chunk_offsets_storage.extent(0)
             >= source_offset_capacity
@@ -3882,6 +4814,9 @@ bool MACEKokkos<Precision>::reserve_factorized_graph_device_capacity(
 
     factorized_execution_space.fence(
         "Replace factorized graph device capacity bundle");
+    // The bundle is gone, so the whole-module tables it served are gone too;
+    // the preparation that follows publishes the new layout's flag.
+    factorized_prepared_graph_staged_tiled = false;
     execution_source_chunk_offsets = {};
     execution_source_edges = {};
     execution_direct_source_offsets = {};
@@ -3893,6 +4828,14 @@ bool MACEKokkos<Precision>::reserve_factorized_graph_device_capacity(
     execution_prepared_num_neigh = {};
     execution_prepared_neigh_indices = {};
     execution_prepared_neigh_types = {};
+    execution_prepared_edge_types = {};
+    execution_prepared_r1_pair_types = {};
+    execution_prepared_r1_active = {};
+    execution_prepared_r1_spline_intervals = {};
+    execution_prepared_r1_local_coordinates = {};
+    execution_prepared_r0_edge_types = {};
+    execution_prepared_neighbor_offsets = {};
+    execution_prepared_neighbor_edges = {};
     streamed_first_neigh = {};
     execution_source_chunk_offsets_storage = {};
     execution_source_edges_storage = {};
@@ -3905,6 +4848,14 @@ bool MACEKokkos<Precision>::reserve_factorized_graph_device_capacity(
     execution_prepared_num_neigh_storage = {};
     execution_prepared_neigh_indices_storage = {};
     execution_prepared_neigh_types_storage = {};
+    execution_prepared_edge_types_storage = {};
+    execution_prepared_r1_pair_types_storage = {};
+    execution_prepared_r1_active_storage = {};
+    execution_prepared_r1_spline_intervals_storage = {};
+    execution_prepared_r1_local_coordinates_storage = {};
+    execution_prepared_r0_edge_types_storage = {};
+    execution_prepared_neighbor_offsets_storage = {};
+    execution_prepared_neighbor_edges_storage = {};
     streamed_first_neigh_storage = {};
 
     const auto allocate = [] (const char* label, const std::size_t count) {
@@ -3934,23 +4885,74 @@ bool MACEKokkos<Precision>::reserve_factorized_graph_device_capacity(
         "Execution R1 prepared source indices capacity", edge_capacity);
     execution_prepared_neigh_types_storage = allocate(
         "Execution R1 prepared neighbor types capacity", neighbor_type_capacity);
+    execution_prepared_edge_types_storage = allocate(
+        "Execution R1 prepared edge types capacity", segmented_edge_capacity);
+    execution_prepared_r1_pair_types_storage = allocate(
+        "Execution R1 prepared symmetric pair types capacity",
+        prepared_r1_edge_capacity);
+    execution_prepared_r1_active_storage = allocate(
+        "Execution R1 prepared active-edge state capacity",
+        prepared_r1_edge_capacity);
+    execution_prepared_r1_spline_intervals_storage = allocate(
+        "Execution R1 prepared spline interval capacity",
+        prepared_r1_edge_capacity);
+    execution_prepared_r1_local_coordinates_storage = prepared_r1_edge_capacity == 0
+        ? Kokkos::View<Precision*>() : Kokkos::View<Precision*>(Kokkos::view_alloc(
+            "Execution R1 prepared spline coordinate capacity",
+            Kokkos::WithoutInitializing), prepared_r1_edge_capacity);
+    execution_prepared_r0_edge_types_storage = allocate(
+        "Execution R0 prepared edge types capacity", segmented_edge_capacity);
+    execution_prepared_neighbor_offsets_storage = allocate(
+        "Execution R0 neighbor segment offsets capacity", neighbor_offset_capacity);
+    execution_prepared_neighbor_edges_storage = allocate(
+        "Execution R0 neighbor segment edges capacity", segmented_edge_capacity);
     streamed_first_neigh_storage = allocate(
         "Execution R1 receiver offsets capacity", receiver_offset_capacity);
     factorized_graph_device_capacity_bytes = sizeof(int)*(
-        source_offset_capacity+source_schedule_edge_capacity
-        +direct_offset_capacity+direct_edge_capacity
-        +edge_capacity+edge_receiver_capacity+neighbor_type_capacity
-        +3*receiver_capacity+feature_capacity+receiver_offset_capacity);
+        execution_source_chunk_offsets_storage.size()
+        +execution_source_edges_storage.size()
+        +execution_direct_source_offsets_storage.size()
+        +execution_direct_source_edges_storage.size()
+        +execution_edge_receivers_storage.size()
+        +execution_prepared_receiver_feature_indices_storage.size()
+        +execution_prepared_node_types_storage.size()
+        +execution_prepared_feature_types_storage.size()
+        +execution_prepared_num_neigh_storage.size()
+        +execution_prepared_neigh_indices_storage.size()
+        +execution_prepared_neigh_types_storage.size()
+        +execution_prepared_edge_types_storage.size()
+        +execution_prepared_r1_pair_types_storage.size()
+        +execution_prepared_r1_active_storage.size()
+        +execution_prepared_r1_spline_intervals_storage.size()
+        +execution_prepared_r0_edge_types_storage.size()
+        +execution_prepared_neighbor_offsets_storage.size()
+        +execution_prepared_neighbor_edges_storage.size()
+        +streamed_first_neigh_storage.size())
+        +sizeof(Precision)*execution_prepared_r1_local_coordinates_storage.size();
     factorized_graph_device_replacement_count += 1;
     return true;
 }
 
 template <typename Precision>
+nlohmann::json MACEKokkos<Precision>::radial_table_cache_report() const
+{
+    return {{"pair", compact_radial_model->cache_report()},
+        {"set", radial_table_set_cache.report()}};
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::set_radial_table_cache_limits(
+    std::size_t max_pair_bytes, std::size_t max_pair_entries,
+    std::size_t max_set_bytes, std::size_t max_set_entries)
+{
+    Kokkos::fence();
+    compact_radial_model->set_cache_limits(max_pair_bytes, max_pair_entries);
+    radial_table_set_cache.set_limits(max_set_bytes, max_set_entries);
+}
+
+template <typename Precision>
 void MACEKokkos<Precision>::prepare_active_types(std::vector<int> node_types)
 {
-    if (!uses_compact_radial)
-        return;
-
     std::sort(node_types.begin(), node_types.end());
     node_types.erase(std::unique(node_types.begin(), node_types.end()), node_types.end());
     if (node_types.empty())
@@ -3959,172 +4961,189 @@ void MACEKokkos<Precision>::prepare_active_types(std::vector<int> node_types)
         if (type < 0 || type >= atomic_numbers_host.size())
             throw std::out_of_range("MACEKokkos active type index is out of range.");
     if (node_types == active_types
-        && (!mace_uses_prepared_execution(streamed_edges) || factorized_ready))
+        && (!uses_prepared_execution(streamed_edges) || factorized_ready))
         return;
 
     Kokkos::fence();
     const int active_count = node_types.size();
     const int pair_count = active_count*(active_count+1)/2;
-    auto pair_tables = std::vector<CompactRadialPairTables>();
-    pair_tables.reserve(pair_count);
-    auto factorized_pair_tables = std::vector<CompactRadialFactorizedPairTables>();
-    if (mace_uses_prepared_execution(streamed_edges) && !single_layer_readout)
-        factorized_pair_tables.reserve(pair_count);
-    for (int active_i=0; active_i<active_count; ++active_i)
-        for (int active_j=active_i; active_j<active_count; ++active_j) {
-            pair_tables.push_back(compact_radial_model->materialize_pair(
-                node_types[active_i], node_types[active_j]));
-            if (mace_uses_prepared_execution(streamed_edges)
-                && !single_layer_readout)
-                factorized_pair_tables.push_back(
-                    compact_radial_model->materialize_factorized_pair(
-                        node_types[active_i], node_types[active_j]));
-        }
-
-    const double h = compact_radial_model->spline_h();
+    const bool prepare_factorized_tables = !direct_foundation_pipeline_enabled
+        && uses_prepared_execution(streamed_edges) && !single_layer_readout;
+    const double h0 = compact_radial_model->spline_h("R0");
+    const double h1 = compact_radial_model->spline_h("R1");
     const double x0 = compact_radial_model->spline_min();
-    const int spline_nodes = compact_radial_model->num_spline_points();
-    const int R0_functions = (l_max+1)*num_channels;
-    auto new_R0_coefficients = Kokkos::View<Precision****,Kokkos::LayoutRight>(
-        "R0 compact coefficients", active_count*active_count,
-        spline_nodes-1, 4, R0_functions);
-    auto h_R0_coefficients = Kokkos::create_mirror_view(new_R0_coefficients);
-    for (int active_i=0; active_i<active_count; ++active_i) {
-        for (int active_j=0; active_j<active_count; ++active_j) {
-            const int ordered_pair = active_i*active_count+active_j;
-            const int unordered_pair = (active_i <= active_j)
-                ? active_i*(2*active_count-active_i-1)/2+active_j
-                : active_j*(2*active_count-active_j-1)/2+active_i;
-            const int global_i = node_types[active_i];
-            const int global_j = node_types[active_j];
-            const auto& values = pair_tables[unordered_pair].R0.values;
-            const auto& derivatives = pair_tables[unordered_pair].R0.derivatives;
-            if (values.size() != R0_functions || derivatives.size() != R0_functions)
-                throw std::runtime_error("Compact radial R0 output has an invalid size.");
-            for (int node=0; node<spline_nodes-1; ++node) {
-                for (int lk=0; lk<R0_functions; ++lk) {
-                    const double value = values[lk][node];
-                    const double deriv = derivatives[lk][node];
-                    const double next_value = values[lk][node+1];
-                    const double next_deriv = derivatives[lk][node+1];
-                    h_R0_coefficients(ordered_pair,node,0,lk) = static_cast<Precision>(value);
-                    h_R0_coefficients(ordered_pair,node,1,lk) = static_cast<Precision>(deriv);
-                    h_R0_coefficients(ordered_pair,node,2,lk) = static_cast<Precision>(
-                        (-3*value-2*h*deriv+3*next_value-h*next_deriv)/(h*h));
-                    h_R0_coefficients(ordered_pair,node,3,lk) = static_cast<Precision>(
-                        (2*value+h*deriv-2*next_value+h*next_deriv)/(h*h*h));
-                }
+    std::vector<std::vector<std::vector<double>>> R1_values, R1_derivatives;
 
-                for (int lk=0; lk<R0_functions; ++lk) {
-                    const int channel = lk%num_channels;
-                    const auto H0_weight = static_cast<Precision>(
-                        H0_weights_host[global_j*num_channels+channel]);
-                    for (int coefficient=0; coefficient<4; ++coefficient)
-                        h_R0_coefficients(ordered_pair,node,coefficient,lk) *= H0_weight;
-                }
+    const RadialTableSetKey cache_key{RadialTableSetKind::active, node_types};
+    auto cached = radial_table_set_cache.find(cache_key);
+    if (!cached) {
+        std::vector<std::shared_ptr<const CompactRadialPairTables>> pair_tables;
+        pair_tables.reserve(pair_count);
+        for (int active_i=0; active_i<active_count; ++active_i)
+            for (int active_j=active_i; active_j<active_count; ++active_j)
+                pair_tables.push_back(compact_radial_model->cached_projected_pair(
+                    node_types[active_i], node_types[active_j]));
 
+        const int r0_spline_nodes = compact_radial_model->num_spline_points("R0");
+        const int R0_functions = (l_max+1)*num_channels;
+        auto new_R0_coefficients = Kokkos::View<Precision****,Kokkos::LayoutRight>(
+            "R0 compact coefficients", active_count*active_count,
+            r0_spline_nodes-1, 4, R0_functions);
+        auto h_R0_coefficients = Kokkos::create_mirror_view(new_R0_coefficients);
+        // Each interval contributes four rows to the same channel projection.
+        // Bound the host scratch independently of the number of spline nodes.
+        constexpr int interval_tile = 64;
+        const std::size_t channels = num_channels;
+        std::vector<Precision> weighted(4*interval_tile*channels);
+        std::vector<Precision> projection(channels*channels);
+        for (int active_i=0; active_i<active_count; ++active_i) {
+            for (int active_j=0; active_j<active_count; ++active_j) {
+                const int ordered_pair = active_i*active_count+active_j;
+                const int unordered_pair = (active_i <= active_j)
+                    ? active_i*(2*active_count-active_i-1)/2+active_j
+                    : active_j*(2*active_count-active_j-1)/2+active_i;
+                const int global_i = node_types[active_i];
+                const int global_j = node_types[active_j];
+                const auto& values = pair_tables[unordered_pair]->R0.values;
+                const auto& derivatives = pair_tables[unordered_pair]->R0.derivatives;
+                if (values.size() != R0_functions || derivatives.size() != R0_functions)
+                    throw std::runtime_error("Compact radial R0 output has an invalid size.");
                 for (int l=0; l<=l_max; ++l) {
-                    auto original = std::vector<Precision>(4*num_channels);
-                    for (int coefficient=0; coefficient<4; ++coefficient)
-                        for (int channel=0; channel<num_channels; ++channel)
-                            original[coefficient*num_channels+channel] =
-                                h_R0_coefficients(
-                                    ordered_pair,node,coefficient,l*num_channels+channel);
-                    for (int coefficient=0; coefficient<4; ++coefficient) {
-                        for (int channel=0; channel<num_channels; ++channel) {
-                            Precision fused = 0.0;
-                            for (int input_channel=0; input_channel<num_channels; ++input_channel)
-                                fused += static_cast<Precision>(
-                                    A0_weights_host[global_i][l][input_channel*num_channels+channel])
-                                    * original[coefficient*num_channels+input_channel];
-                            h_R0_coefficients(
-                                ordered_pair,node,coefficient,l*num_channels+channel) = fused;
+                    const auto& weights = A0_weights_host[global_i][l];
+                    std::copy_n(weights.begin(), projection.size(), projection.begin());
+                    const std::size_t offset = l*channels;
+                    for (int first=0; first<r0_spline_nodes-1;) {
+                        const int count = std::min(interval_tile, r0_spline_nodes-1-first);
+                        for (int row=0; row<count; ++row) {
+                            const int node = first+row;
+                            auto* cubic = weighted.data()+4*channels*row;
+                            for (std::size_t channel=0; channel<channels; ++channel) {
+                                const auto& v = values[offset+channel];
+                                const auto& d = derivatives[offset+channel];
+                                const Precision scale = static_cast<Precision>(
+                                    H0_weights_host[global_j*channels+channel]);
+                                // Round each cubic coefficient before scaling, as in
+                                // the stored Precision table consumed by the model.
+                                cubic[channel] = static_cast<Precision>(v[node])*scale;
+                                cubic[channels+channel] = static_cast<Precision>(d[node])*scale;
+                                cubic[2*channels+channel] = static_cast<Precision>(
+                                    (-3*v[node]-2*h0*d[node]+3*v[node+1]-h0*d[node+1])
+                                    /(h0*h0))*scale;
+                                cubic[3*channels+channel] = static_cast<Precision>(
+                                    (2*v[node]+h0*d[node]-2*v[node+1]+h0*d[node+1])
+                                    /(h0*h0*h0))*scale;
+                            }
                         }
+                        // LayoutRight interleaves angular blocks in each output row.
+                        symmetrix_blas_gemm<Precision>(
+                            CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            4*count, num_channels, num_channels,
+                            1, weighted.data(), num_channels, projection.data(), num_channels,
+                            0, &h_R0_coefficients(ordered_pair,first,0,offset), R0_functions);
+                        first += count;
                     }
                 }
             }
         }
-    }
-    Kokkos::deep_copy(new_R0_coefficients, h_R0_coefficients);
+        Kokkos::deep_copy(new_R0_coefficients, h_R0_coefficients);
 
-    auto R1_values = std::vector<std::vector<std::vector<double>>>();
-    auto R1_derivatives = std::vector<std::vector<std::vector<double>>>();
-    auto A0_values = std::vector<std::vector<std::vector<double>>>();
-    auto A0_derivatives = std::vector<std::vector<std::vector<double>>>();
-    auto A1_values = std::vector<std::vector<std::vector<double>>>();
-    auto A1_derivatives = std::vector<std::vector<std::vector<double>>>();
-    if (!single_layer_readout) {
-        R1_values.reserve(pair_count);
-        R1_derivatives.reserve(pair_count);
-    }
-    for (auto& tables : pair_tables) {
+        auto A0_values = std::vector<std::vector<std::vector<double>>>();
+        auto A0_derivatives = std::vector<std::vector<std::vector<double>>>();
+        auto A1_values = std::vector<std::vector<std::vector<double>>>();
+        auto A1_derivatives = std::vector<std::vector<std::vector<double>>>();
         if (!single_layer_readout) {
-            const auto expected_R1 = static_cast<std::size_t>(
-                Phi1_l.size()*num_channels);
-            if (tables.R1.values.size() != expected_R1
-                || tables.R1.derivatives.size() != expected_R1)
-                throw std::runtime_error(
-                    "Compact radial R1 output has an invalid size.");
-            R1_values.push_back(std::move(tables.R1.values));
-            R1_derivatives.push_back(std::move(tables.R1.derivatives));
+            R1_values.reserve(pair_count);
+            R1_derivatives.reserve(pair_count);
         }
-        if (A0_scaled) {
-            A0_values.push_back(std::move(tables.A0.values));
-            A0_derivatives.push_back(std::move(tables.A0.derivatives));
+        for (const auto& tables : pair_tables) {
+            if (!single_layer_readout) {
+                const auto expected_R1 = static_cast<std::size_t>(
+                    Phi1_l.size()*num_channels);
+                if (tables->R1.values.size() != expected_R1
+                    || tables->R1.derivatives.size() != expected_R1)
+                    throw std::runtime_error(
+                        "Compact radial R1 output has an invalid size.");
+                R1_values.push_back(tables->R1.values);
+                R1_derivatives.push_back(tables->R1.derivatives);
+            }
+            if (A0_scaled) {
+                A0_values.push_back(tables->A0.values);
+                A0_derivatives.push_back(tables->A0.derivatives);
+            }
+            if (A1_scaled) {
+                A1_values.push_back(tables->A1.values);
+                A1_derivatives.push_back(tables->A1.derivatives);
+            }
         }
-        if (A1_scaled) {
-            A1_values.push_back(std::move(tables.A1.values));
-            A1_derivatives.push_back(std::move(tables.A1.derivatives));
-        }
-    }
-    auto new_radial_1 = RadialFunctionSetKokkos<Precision>();
-    if (!single_layer_readout)
-        new_radial_1 = RadialFunctionSetKokkos<Precision>(
-            h, R1_values, R1_derivatives, x0, r_cut);
-    auto new_A0_splines = RadialFunctionSetKokkos<double>();
-    auto new_A1_splines = RadialFunctionSetKokkos<double>();
-    if (A0_scaled)
-        new_A0_splines =
-            RadialFunctionSetKokkos<double>(h, A0_values, A0_derivatives, x0);
-    if (A1_scaled)
-        new_A1_splines =
-            RadialFunctionSetKokkos<double>(h, A1_values, A1_derivatives, x0);
+        auto new_radial_1 = RadialFunctionSetKokkos<Precision>();
+        if (!single_layer_readout)
+            new_radial_1 = RadialFunctionSetKokkos<Precision>(
+                h1, R1_values, R1_derivatives, x0, r_cut);
+        auto new_A0_splines = RadialFunctionSetKokkos<double>();
+        auto new_A1_splines = RadialFunctionSetKokkos<double>();
+        if (A0_scaled)
+            new_A0_splines =
+                RadialFunctionSetKokkos<double>(
+                    h0, A0_values, A0_derivatives, x0);
+        if (A1_scaled)
+            new_A1_splines =
+                RadialFunctionSetKokkos<double>(
+                    h1, A1_values, A1_derivatives, x0);
 
-    auto new_type_to_active = Kokkos::View<int*>("compact type_to_active", atomic_numbers_host.size());
-    auto h_type_to_active = Kokkos::create_mirror_view(new_type_to_active);
-    Kokkos::deep_copy(h_type_to_active, -1);
-    auto new_active_atomic_numbers = std::vector<int>();
-    new_active_atomic_numbers.reserve(active_count);
-    for (int active=0; active<active_count; ++active) {
-        h_type_to_active(node_types[active]) = active;
-        new_active_atomic_numbers.push_back(atomic_numbers_host[node_types[active]]);
-    }
-    Kokkos::deep_copy(new_type_to_active, h_type_to_active);
-    Kokkos::fence();
+        auto new_type_to_active = Kokkos::View<int*>("compact type_to_active", atomic_numbers_host.size());
+        auto h_type_to_active = Kokkos::create_mirror_view(new_type_to_active);
+        Kokkos::deep_copy(h_type_to_active, -1);
+        for (int active=0; active<active_count; ++active)
+            h_type_to_active(node_types[active]) = active;
+        Kokkos::deep_copy(new_type_to_active, h_type_to_active);
+        Kokkos::fence();
 
-    R0_spline_h = h;
+        ActiveRadialTableSet table{new_R0_coefficients, std::move(new_radial_1),
+            std::move(new_A0_splines), std::move(new_A1_splines), new_type_to_active};
+        const auto bytes = table.bytes();
+        cached = radial_table_set_cache.insert(cache_key,
+            RadialTableSet(std::move(table)), bytes);
+    }
+    const auto& table = std::get<ActiveRadialTableSet>(*cached);
+    R0_spline_h = h0;
     R0_spline_min = x0;
-    R0_spline_coefficients = new_R0_coefficients;
-    radial_1 = std::move(new_radial_1);
+    R0_spline_coefficients = table.r0;
+    radial_1 = table.r1;
     release_metal_tables();
-    if (A0_scaled)
-        A0_splines = std::move(new_A0_splines);
-    if (A1_scaled)
-        A1_splines = std::move(new_A1_splines);
-    if (mace_uses_prepared_execution(streamed_edges)
-        && !single_layer_readout)
-        prepare_factorized_model(factorized_pair_tables, h, x0);
-    else if (mace_uses_prepared_execution(streamed_edges))
+    A0_splines = table.a0;
+    A1_splines = table.a1;
+    if (prepare_factorized_tables) {
+        std::vector<std::shared_ptr<const CompactRadialFactorizedPairTables>> pairs;
+        pairs.reserve(pair_count);
+        for (int active_i=0; active_i<active_count; ++active_i)
+            for (int active_j=active_i; active_j<active_count; ++active_j)
+                pairs.push_back(compact_radial_model->cached_factorized_pair(
+                    node_types[active_i], node_types[active_j]));
+        prepare_factorized_model(pairs, h1, x0);
+    } else if (uses_prepared_execution(streamed_edges)) {
         factorized_ready = true;
-    type_to_active = new_type_to_active;
+    }
+    type_to_active = table.type_map;
     num_active_types = active_count;
-    active_atomic_numbers = std::move(new_active_atomic_numbers);
+    active_atomic_numbers.clear();
+    active_atomic_numbers.reserve(active_count);
+    for (const int type : node_types)
+        active_atomic_numbers.push_back(atomic_numbers_host[type]);
     active_types = std::move(node_types);
+    if (direct_foundation_pipeline_enabled) {
+        factorized_schedule_dirty = true;
+        invalidate_factorized_prepared_graph();
+        foundation_pipeline_graph_generation = 0;
+        foundation_pipeline_row_group_offsets.clear();
+        foundation_pipeline_row_group_types.clear();
+    }
+    if (foundation_pipeline_module_ready)
+        refresh_foundation_pipeline_active_tables(R1_values, R1_derivatives);
 }
 
 template <typename Precision>
 void MACEKokkos<Precision>::prepare_factorized_model(
-    const std::vector<CompactRadialFactorizedPairTables>& pair_tables,
+    const std::vector<std::shared_ptr<const CompactRadialFactorizedPairTables>>& pair_tables,
     double h,
     double x0)
 {
@@ -4135,7 +5154,7 @@ void MACEKokkos<Precision>::prepare_factorized_model(
     factorized_schedule_dirty = true;
     invalidate_factorized_prepared_graph();
 
-    const auto& reference = pair_tables.front().R1;
+    const auto& reference = pair_tables.front()->R1;
     const int embedding_width = reference.embedding_width;
     const int num_paths = static_cast<int>(Phi1_l.extent(0));
     const int expected_output_width = num_paths*num_channels;
@@ -4147,7 +5166,7 @@ void MACEKokkos<Precision>::prepare_factorized_model(
     penultimate_values.reserve(pair_tables.size());
     penultimate_derivatives.reserve(pair_tables.size());
     for (const auto& pair : pair_tables) {
-        const auto& factorized = pair.R1;
+        const auto& factorized = pair->R1;
         if (factorized.embedding_width != embedding_width
             || factorized.output_width != expected_output_width
             || factorized.final_projection.size() != reference.final_projection.size())
@@ -4305,7 +5324,7 @@ void MACEKokkos<Precision>::prepare_factorized_model(
     }
 
     using Matrix = Kokkos::View<Precision**,Kokkos::LayoutRight>;
-    using MatrixArray = Kokkos::View<Matrix*,Kokkos::SharedSpace>;
+    using MatrixArray = Kokkos::View<Matrix*,Kokkos::HostSpace>;
     auto projection = MatrixArray(
         Kokkos::view_alloc("Execution R1 projections", Kokkos::SequentialHostInit),
         l_max+1);

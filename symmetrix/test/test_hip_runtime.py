@@ -49,6 +49,13 @@ def test_hip_r1_jit_wave_and_serial_match_generic(
     tmp_path,
     monkeypatch,
 ):
+    """Both HIP R1 edge strategies (``wave`` and ``serial``) match generic.
+
+    ``serial`` here names the HIP R1 edge strategy, not the retired serial
+    evaluator: the calculator always executes through the Kokkos evaluator and
+    ``streamed_edges`` selects the routing.
+    """
+
     from symmetrix import Symmetrix
 
     assert accelerator_capabilities["jit_available"]
@@ -78,18 +85,18 @@ def test_hip_r1_jit_wave_and_serial_match_generic(
 
     generic = debug_factorized_symmetrix(
         model_path,
-        use_kokkos=True,
         dtype="float32",
         streamed_edges="factorized",
+        low_memory=False,
     )
     expected_energy, expected_forces = _evaluate(generic, atoms)
 
     monkeypatch.setenv("SYMMETRIX_JIT_HIP_R1_EDGE_STRATEGY", "wave")
     wave = Symmetrix(
         model_path,
-        use_kokkos=True,
         dtype="float32",
         streamed_edges="factorized",
+        low_memory=False,
     )
     assert wave.jit_status in ("built", "cached")
     assert wave.evaluator.jit_hip_plugin_ready
@@ -99,19 +106,21 @@ def test_hip_r1_jit_wave_and_serial_match_generic(
     )
     wave_energy, wave_forces = _evaluate(wave, atoms)
     assert wave.evaluator.factorized_jit_forward_launch_count == (wave_launches[0] + 1)
-    assert wave.evaluator.factorized_jit_reverse_launch_count == (wave_launches[1] + 2)
+    assert wave.evaluator.factorized_jit_reverse_launch_count == (wave_launches[1] + 1)
+    assert wave.evaluator.factorized_fallback_evaluation_count == 0
 
     monkeypatch.setenv("SYMMETRIX_JIT_HIP_R1_EDGE_STRATEGY", "serial")
     serial = Symmetrix(
         model_path,
-        use_kokkos=True,
         dtype="float32",
         streamed_edges="factorized",
+        low_memory=False,
     )
     assert serial.jit_status in ("built", "cached")
     assert serial.evaluator.jit_hip_plugin_ready
     assert serial.jit_cache_key != wave.jit_cache_key
     serial_energy, serial_forces = _evaluate(serial, atoms)
+    assert serial.evaluator.factorized_fallback_evaluation_count == 0
 
     for actual_energy, actual_forces in (
         (wave_energy, wave_forces),
@@ -164,16 +173,16 @@ def test_hip_r1_hiprtc_module_matches_generic(
 
     generic = debug_factorized_symmetrix(
         model_path,
-        use_kokkos=True,
         dtype=dtype,
         streamed_edges="factorized",
+        low_memory=False,
     )
     expected_energy, expected_forces = _evaluate(generic, atoms)
     module = Symmetrix(
         model_path,
-        use_kokkos=True,
         dtype=dtype,
         streamed_edges="factorized",
+        low_memory=False,
     )
     assert module.jit_compiler_backend == "hiprtc"
     assert module.jit_status in ("built", "cached")
@@ -185,9 +194,9 @@ def test_hip_r1_hiprtc_module_matches_generic(
 
     cached_module = Symmetrix(
         model_path,
-        use_kokkos=True,
         dtype=dtype,
         streamed_edges="factorized",
+        low_memory=False,
     )
     assert cached_module.jit_status == "cached"
     assert cached_module.jit_cache_key == module.jit_cache_key
@@ -226,16 +235,17 @@ def _assert_hip_standard_m0_matches_runtime(tmp_path, dtype, tolerance):
         cell=[8.0, 8.0, 8.0],
         pbc=False,
     )
-    calculator = debug_factorized_symmetrix(
+    from symmetrix import Symmetrix
+
+    calculator = Symmetrix(
         model_path,
-        use_kokkos=True,
         dtype=dtype,
-        streamed_edges="factorized",
+        streamed_edges="direct",
+        low_memory=False,
     )
     evaluator = calculator.evaluator
     assert evaluator.standard_m0_module_ready
     assert evaluator.standard_m0_module_fallback_reason == ""
-    assert evaluator.standard_m0_module_id == ("standard-m0-module-module-v1")
     inputs = calculator._mace_inputs(atoms)
     native_args = (*inputs[:5], np.asarray(inputs[5]).flatten(), inputs[6])
 
@@ -310,18 +320,18 @@ def test_hip_standard_r0_v2_matches_runtime(accelerator_capabilities, tmp_path):
         cell=[8.0, 8.0, 8.0],
         pbc=False,
     )
-    calculator = debug_factorized_symmetrix(
+    from symmetrix import Symmetrix
+
+    calculator = Symmetrix(
         model_path,
-        use_kokkos=True,
         dtype="float32",
-        streamed_edges="factorized",
+        streamed_edges="direct",
+        low_memory=False,
     )
     evaluator = calculator.evaluator
     assert evaluator.standard_r0_module_ready
     assert evaluator.standard_r0_module_fallback_reason == ""
-    assert evaluator.standard_r0_module_id == "standard-r0-module-module-v2"
     evaluator._set_factorized_source_strategy("jit_plugin")
-    evaluator._set_factorized_direct_reverse_executor("runtime")
     inputs = calculator._mace_inputs(atoms)
     native_args = (*inputs[:5], np.asarray(inputs[5]).flatten(), inputs[6])
 

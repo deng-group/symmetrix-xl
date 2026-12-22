@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import traceback
@@ -14,7 +15,39 @@ from pathlib import Path
 
 SCHEMA = "symmetrix.foundation-model-support-result"
 VERSION = 1
+#: Manifest contract version for the current full-message qualification state.
+MANIFEST_VERSION = 5
+SUPPORTED_MANIFEST_VERSIONS = (MANIFEST_VERSION,)
 DEFAULT_MANIFEST = Path(__file__).with_name("foundation_model_support_manifest.json")
+MACE_TOLERANCES = {
+    "float32": {
+        "energy_abs_eV_per_atom": 5.0e-4,
+        "forces_max_abs_eV_per_A": 5.0e-3,
+        "stress_max_abs_eV_per_A3": 8.0e-3,
+    },
+    "float64": {
+        "energy_abs_eV_per_atom": 1.0e-9,
+        "forces_max_abs_eV_per_A": 1.0e-8,
+        "stress_max_abs_eV_per_A3": 1.0e-9,
+    },
+}
+
+
+#: Version of the optional long-range capacity vocabulary: the fields a
+#: capacity probe's ``long_range`` block may carry and the manifest's
+#: ``long_range_capacity`` section defines.  Version 1 ships the MACE-POLAR-1
+#: fields ``n_k``, ``table_bytes``, ``correction_mode``, and
+#: ``rebuild_on_cell_change``. See docs/developer/execution_planner.md for
+#: workspace and capacity reporting.
+LONG_RANGE_CAPACITY_VERSION = 1
+#: Analytic correction modes selected by a graph's pbc class.  The
+#: ``correction_modes`` mapping of the manifest vocabulary must list exactly
+#: these keys.
+LONG_RANGE_CORRECTION_MODES = (
+    "makov-payne-dabo",
+    "slab-dipole",
+    "none",
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -29,7 +62,7 @@ def load_manifest(path: Path) -> dict:
     value = json.loads(path.read_text())
     if value.get("schema") != "symmetrix.foundation-model-support-matrix":
         raise ValueError("invalid Foundation support manifest schema")
-    if value.get("version") != 1:
+    if value.get("version") not in SUPPORTED_MANIFEST_VERSIONS:
         raise ValueError("unsupported Foundation support manifest version")
     ids = [row.get("id") for row in value.get("models", ())]
     if not ids or len(ids) != len(set(ids)) or any(not item for item in ids):
@@ -59,6 +92,7 @@ def load_manifest(path: Path) -> dict:
             raise ValueError("capacity probe has invalid backend")
         if probe.get("expected_m1_tile_channels") not in {None, 1, 4, 8, 16, 32}:
             raise ValueError("capacity probe has invalid expected M1 tile width")
+        _validate_probe_long_range(probe)
     cross_limits = value.get("cross_precision_tolerances", {})
     if set(cross_limits) != {
         "energy_abs_eV_per_atom",
@@ -66,7 +100,52 @@ def load_manifest(path: Path) -> dict:
         "stress_max_abs_eV_per_A3",
     }:
         raise ValueError("cross-precision tolerances are incomplete")
+    _validate_manifest_long_range_capacity(value)
+    if value.get("tolerances") != MACE_TOLERANCES:
+        raise ValueError("manifest must preserve generic MACE tolerances")
     return value
+
+
+def _validate_manifest_long_range_capacity(value: dict) -> None:
+    """Validate the optional long-range capacity vocabulary.
+
+    The vocabulary is additive at manifest version 2: manifests without the
+    ``long_range_capacity`` section and probes without a ``long_range`` block
+    load unchanged, because only models with a k-space layer carry one.
+    """
+
+    vocabulary = value.get("long_range_capacity")
+    if vocabulary is not None:
+        if vocabulary.get("version") != LONG_RANGE_CAPACITY_VERSION:
+            raise ValueError("unsupported long-range capacity vocabulary version")
+        if set(vocabulary.get("correction_modes", ())) != set(
+            LONG_RANGE_CORRECTION_MODES
+        ):
+            raise ValueError(
+                "long-range correction modes disagree with the reader vocabulary"
+            )
+
+
+def _validate_probe_long_range(probe: dict) -> None:
+    """Type-check a capacity probe's optional ``long_range`` block."""
+
+    block = probe.get("long_range")
+    if block is None:
+        return
+    n_k = block.get("n_k")
+    if isinstance(n_k, bool) or not isinstance(n_k, int) or n_k < 1:
+        raise ValueError("capacity probe has invalid long-range n_k")
+    table_bytes = block.get("table_bytes")
+    if (
+        isinstance(table_bytes, bool)
+        or not isinstance(table_bytes, int)
+        or table_bytes < 0
+    ):
+        raise ValueError("capacity probe has invalid long-range table_bytes")
+    if block.get("correction_mode") not in LONG_RANGE_CORRECTION_MODES:
+        raise ValueError("capacity probe has invalid long-range correction mode")
+    if not isinstance(block.get("rebuild_on_cell_change"), bool):
+        raise ValueError("capacity probe has invalid long-range rebuild trigger")
 
 
 def chemistry_status(model: dict, structure: str) -> tuple[bool, str | None]:
@@ -193,6 +272,12 @@ def numerical_errors(reference: dict, candidate: dict, atoms: int) -> dict:
     }
 
 
+def parity_failures(errors: dict, tolerances: dict) -> list[str]:
+    """Return numerical fields exceeding the selected worker contract."""
+
+    return [name for name, value in errors.items() if value > tolerances[name]]
+
+
 def cross_precision_assessment(
     reference: dict, candidate: dict, atoms: int, tolerances: dict
 ) -> tuple[dict, list[str]]:
@@ -227,6 +312,11 @@ def direct_identity(calculator, backend: str, profile: str = "speed") -> dict:
                 evaluator, "factorized_selected_direct_reverse_executor", None
             ),
             "r0_implementation": getattr(evaluator, "r0_implementation", None),
+            "r0_route": getattr(evaluator, "_r0_loader_implementation", None),
+            "r0_backend": getattr(evaluator, "r0_backend", None),
+            "r0_artifact_origin": getattr(evaluator, "r0_artifact_origin", None),
+            "r0_schedule": getattr(evaluator, "r0_schedule", None),
+            "r0_profile": getattr(evaluator, "r0_profile", None),
             "r0_module_id": getattr(evaluator, "r0_module_id", None),
             "m0_implementation": getattr(evaluator, "m0_implementation", None),
             "m0_module_id": getattr(evaluator, "m0_module_id", None),
@@ -287,12 +377,68 @@ def direct_identity(calculator, backend: str, profile: str = "speed") -> dict:
         failures.append(f"fallback evaluation count is {fallback}")
     if not generated:
         failures.append("generated forward/reverse execution was not observed")
+    if ordinary:
+        implementation = executors["r0_implementation"]
+        route = executors["r0_route"]
+        r0_backend = executors["r0_backend"]
+        origin = executors["r0_artifact_origin"]
+        schedule = executors["r0_schedule"]
+        r0_profile = executors["r0_profile"]
+        module_id = executors["r0_module_id"]
+        expected_backend = "host" if backend == "cpu" else backend
+        if r0_backend != expected_backend:
+            failures.append(
+                f"R0 reported backend {r0_backend!r}, expected {expected_backend!r}"
+            )
+        if implementation == "generic":
+            if origin is not None:
+                failures.append("generic R0 reported an artifact origin")
+            if schedule != "generic":
+                failures.append("generic R0 reported a generated schedule")
+            if r0_profile != "generic":
+                failures.append("generic R0 reported a generated profile")
+            if module_id:
+                failures.append("generic R0 reported a generated artifact ID")
+        elif implementation == "generated":
+            if not module_id:
+                failures.append("generated R0 reported no artifact ID")
+            if route == "builtin":
+                if origin is not None:
+                    failures.append("builtin R0 reported an artifact origin")
+                if schedule != "frozen" or r0_profile != "fixed-weight-coordinate":
+                    failures.append("builtin R0 schedule/profile are inconsistent")
+            elif route == "host_plugin":
+                if expected_backend != "host":
+                    failures.append("host-plugin R0 route is inconsistent with backend")
+                if origin not in {"prebuilt", "cache", "runtime"}:
+                    failures.append("host-plugin R0 reported no valid artifact origin")
+                if schedule != "host-owner" or r0_profile != "owner-batched":
+                    failures.append("host-plugin R0 schedule/profile are inconsistent")
+            elif route == "device_module":
+                if expected_backend not in {"cuda", "hip"}:
+                    failures.append(
+                        "device-module R0 route is inconsistent with backend"
+                    )
+                if origin not in {"prebuilt", "cache", "runtime"}:
+                    failures.append(
+                        "device-module R0 reported no valid artifact origin"
+                    )
+                if schedule in {None, "", "generic", "frozen", "host-owner"}:
+                    failures.append("device-module R0 reported no native schedule")
+                if not isinstance(r0_profile, str) or not re.fullmatch(
+                    r"persistent-[1-9][0-9]*", r0_profile
+                ):
+                    failures.append("device-module R0 reported no native profile")
+            else:
+                failures.append(f"generated R0 reported invalid loader route {route!r}")
+        else:
+            failures.append(f"R0 reported invalid implementation {implementation!r}")
     if ordinary and profile == "capacity":
         for stage in ("r0", "m0"):
             implementation = executors[f"{stage}_implementation"]
             module_id = executors[f"{stage}_module_id"]
             specialized = (
-                {"builtin", "device_module"}
+                {"generated"}
                 if stage == "r0"
                 else {"builtin", "device_module", "host_plugin"}
             )
@@ -369,7 +515,6 @@ def run_worker(args) -> dict:
     neighbor_skin = 0.5
     options = {
         "dtype": args.dtype,
-        "use_kokkos": True,
         "execution_profile": args.profile,
         "neighbor_skin": neighbor_skin,
     }
@@ -382,19 +527,7 @@ def run_worker(args) -> dict:
     directed_edges = len(direct_inputs[6])
     direct_values = evaluate(direct, atoms.copy())
     identity = direct_identity(direct, args.backend, args.profile)
-    non_compiled_options = dict(options)
-    non_compiled_options.pop("_debug_execution_plan", None)
-    non_compiled = Symmetrix(
-        args.compact_model, streamed_edges="non-compiled", **non_compiled_options
-    )
-    non_compiled_values = evaluate(non_compiled, atoms.copy())
-    errors = numerical_errors(non_compiled_values, direct_values, len(atoms))
-    limits = manifest["tolerances"][args.dtype]
-    parity_failures = [name for name, value in errors.items() if value > limits[name]]
-    failures = [
-        *identity["gate_failures"],
-        *[f"{name} exceeds tolerance" for name in parity_failures],
-    ]
+    failures = list(identity["gate_failures"])
     cross_precision = None
     if args.reference_output is not None:
         reference_record = json.loads(args.reference_output.read_text())
@@ -467,7 +600,6 @@ def run_worker(args) -> dict:
             "build_info": build_info,
         },
         "direct": identity,
-        "parity": {"errors": errors, "tolerances": limits},
         "cross_precision": cross_precision,
         "failures": failures,
         "outputs": {

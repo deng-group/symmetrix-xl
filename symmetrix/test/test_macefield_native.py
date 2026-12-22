@@ -1,3 +1,4 @@
+import copy
 import json
 from pathlib import Path
 
@@ -78,6 +79,59 @@ def macefield_json_path(tmp_path_factory, macefield_model_path):
     return output_path
 
 
+def test_macefield_admits_the_staged_field_route(macefield_json_path):
+    """A two-interaction `pre_linear_up` field model opens the staged route.
+
+    This is the admitted half of the old pre-cutover refusal: the setter must
+    accept the checkpoint's graph, leave the evaluator requesting the staged
+    policy, and report the two-interaction sequence before any bundle loads.
+    """
+    _skip_without_kokkos()
+    evaluator = native_symmetrix.MACEKokkosFloat(str(macefield_json_path))
+    evaluator._set_direct_foundation(True)
+    evaluator._set_direct_foundation_pipeline(True)
+
+    assert evaluator.direct_foundation_pipeline_requested is True
+    assert evaluator.foundation_pipeline_ready is False
+    report = dict(evaluator.foundation_pipeline_report)
+    assert report["requested"] == "true"
+    assert report["layout"] == "angular-slabs-v1"
+
+
+def test_macefield_refuses_residual_first_staged_route_by_name(
+    residual_first_macefield_artifacts,
+):
+    """A first-interaction residual is refused by name and leaves no request.
+
+    The admitted shape is the split `P -> field -> U` leg, which consumes the
+    product weights; a residual-first model has no such leg, so the policy
+    setter must refuse rather than stage an evaluation the route cannot run.
+    """
+    _skip_without_kokkos()
+    evaluator = native_symmetrix.MACEKokkosFloat(
+        str(residual_first_macefield_artifacts["json_path"])
+    )
+    evaluator._set_direct_foundation(True)
+    with pytest.raises(ValueError, match="first-layer residual"):
+        evaluator._set_direct_foundation_pipeline(True)
+    assert evaluator.direct_foundation_pipeline_requested is False
+
+
+def test_single_layer_field_is_refused_by_the_stage_registry():
+    """The single-layer stage set refuses field coupling by name."""
+    from symmetrix.foundation_pipeline_source import load_foundation_stage_registry
+    from symmetrix.foundation_pipeline_stages import HOST_STAGE_VARIANTS
+    from test_mh0_stage_registry import _policy
+    from test_single_layer_foundation_pipeline import _canonical_single_layer_model
+
+    model = _canonical_single_layer_model()
+    model["has_field_coupling"] = True
+    registry = load_foundation_stage_registry(None)
+    policy = _policy(model, registry, target="host", variants=HOST_STAGE_VARIANTS)
+    with pytest.raises(ValueError, match="does not support MACEField"):
+        native_symmetrix._resolve_mh0_stage_set(model, policy)
+
+
 @pytest.fixture(scope="module")
 def macefield_full_json_path(tmp_path_factory, macefield_model_path):
     output_path = tmp_path_factory.mktemp("macefield-full-json") / "macefield.json"
@@ -86,6 +140,19 @@ def macefield_full_json_path(tmp_path_factory, macefield_model_path):
         species=[7, 13],
         head="mp-dielectric",
     )
+    output_path.write_text(json.dumps(data))
+    return output_path
+
+
+@pytest.fixture(scope="module")
+def standard_full_json_path(tmp_path_factory, macefield_full_json_path):
+    """Expose the same two-layer compact weights through the weighted MACE ABI."""
+
+    data = copy.deepcopy(json.loads(macefield_full_json_path.read_text()))
+    data["model_type"] = "MACE"
+    data["has_field_coupling"] = False
+    data.pop("field_couplings", None)
+    output_path = tmp_path_factory.mktemp("standard-full-json") / "standard.json"
     output_path.write_text(json.dumps(data))
     return output_path
 
@@ -179,26 +246,16 @@ def residual_first_macefield_artifacts(tmp_path_factory):
             head="test",
             num_spline_points=256,
         )
-        legacy_data = extract_mace_data(
-            checkpoint_path,
-            species=[7, 13],
-            head="test",
-            num_spline_points=256,
-            radial_format="pair-splines",
-        )
     finally:
         torch.set_default_dtype(previous_dtype)
 
     json_path = artifact_dir / "macefield.json"
     json_path.write_text(json.dumps(data))
-    legacy_json_path = artifact_dir / "macefield-legacy.json"
-    legacy_json_path.write_text(json.dumps(legacy_data))
     return {
         "model": model,
         "checkpoint_path": checkpoint_path,
         "data": data,
         "json_path": json_path,
-        "legacy_json_path": legacy_json_path,
     }
 
 
@@ -256,19 +313,19 @@ def rank2_macefield_artifacts(tmp_path_factory):
     }
 
 
-@pytest.mark.parametrize("evaluator_name", ["MACE", "MACEKokkos"])
-def test_macefield_loads_non_128_channel_model(
-    small_channel_macefield_json_path,
-    evaluator_name,
-):
-    if not hasattr(native_symmetrix, evaluator_name):
-        pytest.skip(f"Symmetrix was built without {evaluator_name}.")
-    if evaluator_name == "MACEKokkos" and not native_symmetrix._kokkos_is_initialized():
+def _skip_without_kokkos():
+    if not hasattr(native_symmetrix, "MACEKokkos"):
+        pytest.skip("Symmetrix was built without Kokkos bindings.")
+    if not native_symmetrix._kokkos_is_initialized():
         native_symmetrix._init_kokkos()
 
-    evaluator = getattr(native_symmetrix, evaluator_name)(
-        str(small_channel_macefield_json_path)
-    )
+
+def test_macefield_loads_non_128_channel_model(
+    small_channel_macefield_json_path,
+):
+    _skip_without_kokkos()
+
+    evaluator = native_symmetrix.MACEKokkos(str(small_channel_macefield_json_path))
 
     assert evaluator.has_field_coupling is True
 
@@ -327,45 +384,35 @@ def test_residual_first_schema_matches_upstream_skip(
     )
 
 
-@pytest.mark.parametrize("evaluator_name", ["MACE", "MACEKokkos"])
 def test_loader_accepts_nonstandard_readout_hidden_size(
     residual_first_macefield_artifacts,
     tmp_path,
-    evaluator_name,
 ):
-    if not hasattr(native_symmetrix, evaluator_name):
-        pytest.skip(f"Symmetrix was built without {evaluator_name}.")
-    if evaluator_name == "MACEKokkos" and not native_symmetrix._kokkos_is_initialized():
-        native_symmetrix._init_kokkos()
+    _skip_without_kokkos()
 
     data = dict(residual_first_macefield_artifacts["data"])
     hidden_size = 7
     data["readout_2_hidden_size"] = hidden_size
     data["readout_2_weights_1"] = [0.0] * (data["num_channels"] * hidden_size)
     data["readout_2_weights_2"] = [0.0] * hidden_size
-    model_path = tmp_path / f"readout-hidden-{evaluator_name}.json"
+    model_path = tmp_path / "readout-hidden.json"
     model_path.write_text(json.dumps(data))
 
-    getattr(native_symmetrix, evaluator_name)(str(model_path))
+    native_symmetrix.MACEKokkos(str(model_path))
 
 
-@pytest.mark.parametrize("evaluator_name", ["MACE", "MACEKokkos"])
 def test_residual_first_loader_rejects_missing_weights(
     residual_first_macefield_artifacts,
     tmp_path,
-    evaluator_name,
 ):
-    if not hasattr(native_symmetrix, evaluator_name):
-        pytest.skip(f"Symmetrix was built without {evaluator_name}.")
-    if evaluator_name == "MACEKokkos" and not native_symmetrix._kokkos_is_initialized():
-        native_symmetrix._init_kokkos()
+    _skip_without_kokkos()
     data = dict(residual_first_macefield_artifacts["data"])
     data.pop("H1_first_residual_weights")
     path = tmp_path / "missing-first-residual.json"
     path.write_text(json.dumps(data))
 
     with pytest.raises(ValueError, match="invalid H1 residual extent"):
-        getattr(native_symmetrix, evaluator_name)(str(path))
+        native_symmetrix.MACEKokkos(str(path))
 
 
 def _rank2_upstream_transform(model, h1_pre, electric_field):
@@ -391,16 +438,11 @@ def test_rank2_field_schema_contains_all_angular_paths(rank2_macefield_artifacts
         assert len(instruction["wigner_3j"]) == (2 * l_in + 1) * 3 * (2 * l_out + 1)
 
 
-@pytest.mark.parametrize("evaluator_name", ["MACE", "MACEKokkos"])
 def test_field_loader_rejects_L_max_above_two(
     rank2_macefield_artifacts,
     tmp_path,
-    evaluator_name,
 ):
-    if not hasattr(native_symmetrix, evaluator_name):
-        pytest.skip(f"Symmetrix was built without {evaluator_name}.")
-    if evaluator_name == "MACEKokkos" and not native_symmetrix._kokkos_is_initialized():
-        native_symmetrix._init_kokkos()
+    _skip_without_kokkos()
 
     data = dict(rank2_macefield_artifacts["data"])
     data["L_max"] = 3
@@ -408,23 +450,16 @@ def test_field_loader_rejects_L_max_above_two(
     json_path.write_text(json.dumps(data))
 
     with pytest.raises(RuntimeError, match=r"1 <= L_max <= 2"):
-        getattr(native_symmetrix, evaluator_name)(str(json_path))
+        native_symmetrix.MACEKokkos(str(json_path))
 
 
-@pytest.mark.parametrize("evaluator_name", ["MACE", "MACEKokkos"])
 def test_rank2_field_h1_matches_upstream(
     rank2_macefield_artifacts,
-    evaluator_name,
 ):
-    if not hasattr(native_symmetrix, evaluator_name):
-        pytest.skip(f"Symmetrix was built without {evaluator_name}.")
-    if evaluator_name == "MACEKokkos" and not native_symmetrix._kokkos_is_initialized():
-        native_symmetrix._init_kokkos()
+    _skip_without_kokkos()
 
     model = rank2_macefield_artifacts["model"]
-    evaluator = getattr(native_symmetrix, evaluator_name)(
-        str(rank2_macefield_artifacts["json_path"])
-    )
+    evaluator = native_symmetrix.MACEKokkos(str(rank2_macefield_artifacts["json_path"]))
     generator = torch.Generator(device="cpu").manual_seed(20260806)
     h1_pre = torch.randn((3, 36), dtype=torch.float64, generator=generator)
     electric_field = torch.randn((3, 3), dtype=torch.float64, generator=generator)
@@ -437,20 +472,13 @@ def test_rank2_field_h1_matches_upstream(
     assert np.allclose(actual, expected.numpy(force=True), atol=1e-12, rtol=1e-12)
 
 
-@pytest.mark.parametrize("evaluator_name", ["MACE", "MACEKokkos"])
 def test_rank2_reverse_field_h1_matches_autograd(
     rank2_macefield_artifacts,
-    evaluator_name,
 ):
-    if not hasattr(native_symmetrix, evaluator_name):
-        pytest.skip(f"Symmetrix was built without {evaluator_name}.")
-    if evaluator_name == "MACEKokkos" and not native_symmetrix._kokkos_is_initialized():
-        native_symmetrix._init_kokkos()
+    _skip_without_kokkos()
 
     model = rank2_macefield_artifacts["model"]
-    evaluator = getattr(native_symmetrix, evaluator_name)(
-        str(rank2_macefield_artifacts["json_path"])
-    )
+    evaluator = native_symmetrix.MACEKokkos(str(rank2_macefield_artifacts["json_path"]))
     generator = torch.Generator(device="cpu").manual_seed(20260807)
     h1_pre = torch.randn(
         (2, 36), dtype=torch.float64, generator=generator, requires_grad=True
@@ -481,7 +509,8 @@ def test_rank2_reverse_field_h1_matches_autograd(
 
 
 def test_native_compute_field_h1_matches_standalone_transform(macefield_json_path):
-    evaluator = native_symmetrix.MACE(str(macefield_json_path))
+    _skip_without_kokkos()
+    evaluator = native_symmetrix.MACEKokkos(str(macefield_json_path))
 
     assert evaluator.has_field_coupling is True
 
@@ -492,7 +521,7 @@ def test_native_compute_field_h1_matches_standalone_transform(macefield_json_pat
         electric_field,
     ).numpy(force=True)
 
-    evaluator.H1 = _compact_to_native_h1(h1_pre.numpy(force=True)).tolist()
+    evaluator.H1 = _compact_to_native_h1(h1_pre.numpy(force=True))
     evaluator.compute_field_H1(
         h1_pre.shape[0], electric_field.numpy(force=True).reshape(-1)
     )
@@ -505,6 +534,7 @@ def test_legacy_unversioned_rank1_field_json_matches_versioned(
     macefield_json_path,
     tmp_path,
 ):
+    _skip_without_kokkos()
     data = json.loads(macefield_json_path.read_text())
     coupling = data["field_couplings"][0]
     coupling.pop("schema_version")
@@ -515,9 +545,9 @@ def test_legacy_unversioned_rank1_field_json_matches_versioned(
     legacy_path.write_text(json.dumps(data))
 
     h1_pre, electric_field = _frozen_inputs()
-    versioned = native_symmetrix.MACE(str(macefield_json_path))
-    legacy = native_symmetrix.MACE(str(legacy_path))
-    native_h1 = _compact_to_native_h1(h1_pre.numpy(force=True)).tolist()
+    versioned = native_symmetrix.MACEKokkos(str(macefield_json_path))
+    legacy = native_symmetrix.MACEKokkos(str(legacy_path))
+    native_h1 = _compact_to_native_h1(h1_pre.numpy(force=True))
     versioned.H1 = native_h1
     legacy.H1 = native_h1
     field = electric_field.numpy(force=True).reshape(-1)
@@ -530,7 +560,8 @@ def test_legacy_unversioned_rank1_field_json_matches_versioned(
 
 
 def test_native_reverse_field_h1_matches_torch_autograd(macefield_json_path):
-    evaluator = native_symmetrix.MACE(str(macefield_json_path))
+    _skip_without_kokkos()
+    evaluator = native_symmetrix.MACEKokkos(str(macefield_json_path))
     coupling = _compact_field_coupling_from_json(macefield_json_path)
 
     h1_pre, electric_field = _frozen_inputs()
@@ -542,11 +573,11 @@ def test_native_reverse_field_h1_matches_torch_autograd(macefield_json_path):
     h1_post = _standalone_field_transform(coupling, h1_pre, electric_field)
     torch.sum(h1_post * h1_post_adj).backward()
 
-    evaluator.H1 = _compact_to_native_h1(h1_pre.detach().numpy(force=True)).tolist()
+    evaluator.H1 = _compact_to_native_h1(h1_pre.detach().numpy(force=True))
     evaluator.compute_field_H1(
         h1_pre.shape[0], electric_field.detach().numpy(force=True).reshape(-1)
     )
-    evaluator.H1_adj = _compact_to_native_h1(h1_post_adj.numpy(force=True)).tolist()
+    evaluator.H1_adj = _compact_to_native_h1(h1_post_adj.numpy(force=True))
     evaluator.reverse_field_H1(
         h1_pre.shape[0], electric_field.detach().numpy(force=True).reshape(-1)
     )
@@ -595,42 +626,6 @@ def test_kokkos_compute_field_h1_matches_native_transform(macefield_json_path):
     assert np.allclose(actual, expected, atol=_FIELD_TABLE_ATOL, rtol=_FIELD_TABLE_RTOL)
 
 
-def test_kokkos_reverse_field_h1_matches_native_reverse(macefield_json_path):
-    if not hasattr(native_symmetrix, "MACEKokkos"):
-        pytest.skip("Symmetrix was built without Kokkos bindings.")
-    if not native_symmetrix._kokkos_is_initialized():
-        native_symmetrix._init_kokkos()
-
-    h1_pre, electric_field = _frozen_inputs()
-    generator = torch.Generator(device="cpu").manual_seed(20260711)
-    h1_post_adj = torch.randn(h1_pre.shape, dtype=torch.float64, generator=generator)
-
-    native = native_symmetrix.MACE(str(macefield_json_path))
-    native.H1 = _compact_to_native_h1(h1_pre.numpy(force=True)).tolist()
-    native.compute_field_H1(
-        h1_pre.shape[0], electric_field.numpy(force=True).reshape(-1)
-    )
-    native.H1_adj = _compact_to_native_h1(h1_post_adj.numpy(force=True)).tolist()
-    native.reverse_field_H1(
-        h1_pre.shape[0], electric_field.numpy(force=True).reshape(-1)
-    )
-
-    kokkos = native_symmetrix.MACEKokkos(str(macefield_json_path))
-    kokkos.H1 = _compact_to_native_h1(h1_pre.numpy(force=True))
-    kokkos.compute_field_H1(
-        h1_pre.shape[0], electric_field.numpy(force=True).reshape(-1)
-    )
-    kokkos.H1_adj = _compact_to_native_h1(h1_post_adj.numpy(force=True))
-    kokkos.reverse_field_H1(
-        h1_pre.shape[0], electric_field.numpy(force=True).reshape(-1)
-    )
-
-    assert np.allclose(kokkos.H1_adj, native.H1_adj, atol=1e-12, rtol=1e-12)
-    assert np.allclose(
-        kokkos.electric_field_adj, native.electric_field_adj, atol=1e-12, rtol=1e-12
-    )
-
-
 def test_native_field_energy_forces_match_ase_macefield(
     macefield_full_json_path, macefield_model_path
 ):
@@ -649,7 +644,9 @@ def test_native_field_energy_forces_match_ase_macefield(
     expected_energy = atoms.get_potential_energy()
     expected_forces = atoms.get_forces()
 
-    evaluator = native_symmetrix.MACE(str(macefield_full_json_path))
+    _skip_without_kokkos()
+    evaluator = native_symmetrix.MACEKokkos(str(macefield_full_json_path))
+    _load_direct_artifact(evaluator, str(macefield_full_json_path), "float64")
     atomic_numbers = atoms.get_atomic_numbers().tolist()
     mace_atomic_numbers = evaluator.atomic_numbers
     i_list, j_list, r, xyz = neighbor_list("ijdD", atoms, evaluator.r_cut)
@@ -684,13 +681,6 @@ def test_native_field_energy_forces_match_ase_macefield(
     assert np.allclose(native_forces, expected_forces, atol=2e-3)
 
 
-def _skip_without_kokkos():
-    if not hasattr(native_symmetrix, "MACEKokkos"):
-        pytest.skip("Symmetrix was built without Kokkos bindings.")
-    if not native_symmetrix._kokkos_is_initialized():
-        native_symmetrix._init_kokkos()
-
-
 def _load_direct_artifact(evaluator, model_path, dtype):
     execution_space = native_symmetrix._kokkos_default_execution_space()
     if execution_space in ("OpenMP", "Serial"):
@@ -711,8 +701,8 @@ def _load_direct_artifact(evaluator, model_path, dtype):
             loader(str(artifact.artifact_path))
 
 
-def _field_backend_inputs(evaluator):
-    atoms = bulk("AlN", "wurtzite", a=3.112, c=4.982)
+def _field_backend_inputs(evaluator, repeat=1):
+    atoms = bulk("AlN", "wurtzite", a=3.112, c=4.982).repeat((repeat,) * 3)
     atomic_numbers = atoms.get_atomic_numbers().tolist()
     mace_atomic_numbers = evaluator.atomic_numbers
     i_list, j_list, r, xyz = neighbor_list("ijdD", atoms, evaluator.r_cut)
@@ -729,24 +719,184 @@ def _field_backend_inputs(evaluator):
     return num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r, i_list
 
 
-@pytest.mark.parametrize(
-    "evaluator_name,mode",
-    [
-        ("MACE", "materialized"),
-        ("MACE", "generic"),
-        ("MACEKokkos", "materialized"),
-        ("MACEKokkos", "generic"),
-    ],
+@pytest.fixture(
+    scope="module",
+    params=(
+        ("MACEKokkosFloat", "float32", False, 5e-4),
+        ("MACEKokkosFloat", "float32", True, 5e-4),
+        ("MACEKokkos", "float64", False, 3e-10),
+        ("MACEKokkos", "float64", True, 3e-10),
+    ),
+    ids=("f32-unity", "f32-weighted", "f64-unity", "f64-weighted"),
 )
+def generated_host_r0_artifact(
+    request, macefield_full_json_path, standard_full_json_path, tmp_path_factory
+):
+    _skip_without_kokkos()
+    if native_symmetrix._kokkos_default_execution_space() not in ("OpenMP", "Serial"):
+        pytest.skip(
+            "generated R0 CPU baseline requires Kokkos OpenMP or Serial; "
+            f"active execution space is {native_symmetrix._kokkos_default_execution_space()}"
+        )
+
+    from symmetrix.jit import artifact_cache_inputs, prepare_jit_artifact
+    from symmetrix.mace_jit_operator_codegen import (
+        OPERATOR_ARTIFACT_ENVELOPE,
+        render_jit_r0_host_plugin,
+    )
+
+    kokkos_class, dtype, weighted, atol = request.param
+    model_path = standard_full_json_path if weighted else macefield_full_json_path
+    model_data = json.loads(model_path.read_text())
+    if weighted:
+        # Alchemical execution admits a single prediction head. The flat
+        # payload already holds the exported default's exact parameters.
+        heads = model_data.pop("prediction_heads")
+        assert model_data["head"] == heads["default"]
+        for name, values in heads["parameters"][heads["default"]].items():
+            assert model_data[name] == values
+        model_path = tmp_path_factory.mktemp("r0-weighted-single-head") / "model.json"
+        model_path.write_text(json.dumps(model_data))
+    source, metadata = render_jit_r0_host_plugin(
+        model_data["execution_contracts"]["R0"],
+        precision=dtype,
+        target="x86-64-v3",
+        apply_edge_weights=weighted,
+    )
+    artifact = prepare_jit_artifact(
+        source,
+        abi=artifact_cache_inputs(metadata, OPERATOR_ARTIFACT_ENVELOPE),
+        build={"operator": metadata},
+        cxx_flags=None,
+        host_target="x86-64-v3",
+        cache_root=tmp_path_factory.mktemp(f"r0-{dtype}-{weighted}"),
+        artifact_name=f"r0_host_parity_{dtype}_{'weighted' if weighted else 'unity'}",
+    )
+    assert artifact.available, (artifact.reason, artifact.diagnostics)
+    assert metadata["stage"] == "R0"
+    assert metadata["schedule"] == "host-owner"
+    return kokkos_class, dtype, weighted, atol, model_path, artifact, metadata
+
+
+@pytest.mark.parametrize("graph_repeat", (1, 2), ids=("small", "large"))
+def test_generated_host_r0_matches_builtin_execution(
+    generated_host_r0_artifact, graph_repeat
+):
+    (
+        kokkos_class,
+        dtype,
+        weighted,
+        atol,
+        model_path,
+        artifact,
+        metadata,
+    ) = generated_host_r0_artifact
+    control = getattr(native_symmetrix, kokkos_class)(str(model_path))
+    generated = getattr(native_symmetrix, kokkos_class)(str(model_path))
+    _load_direct_artifact(control, model_path, dtype)
+    _load_direct_artifact(generated, model_path, dtype)
+    generated._load_r0_host_plugin(
+        str(artifact.artifact_path),
+        weighted,
+        metadata["generated_identity"]["target"],
+    )
+    assert generated.r0_implementation == "generated"
+    assert generated._r0_loader_implementation == "host_plugin"
+    assert generated.r0_backend == "host"
+    assert generated.r0_schedule == "host-owner"
+    assert generated.r0_profile == "owner-batched"
+    assert generated.r0_host_plugin_ready
+    assert generated.r0_host_plugin_artifact_id == metadata["artifact_id"]
+
+    for evaluator in (control, generated):
+        evaluator.set_streamed_edges("direct")
+        evaluator._set_factorized_source_strategy("jit_plugin")
+        evaluator._set_edge_geometry_policy(
+            "unit-f32-radius-f64-v1" if dtype == "float32" else "cartesian-f64-v1"
+        )
+        evaluator._set_standard_m0_executor("standard")
+        evaluator._set_m1_polynomial_policy("recompute")
+        evaluator._set_mh0_state_policy("reuse-adjoints-v1")
+        # Both fixtures keep the field export's h1_affine_mode="pre_linear_up",
+        # so factorized_direct_profile_requested() is false
+        # (mace_kokkos_runtime.cpp:6787) and the profile is factorized_state.
+        assert evaluator.factorized_execution_profile == "factorized_state"
+        # Y-only storage omits the harmonic gradients the native tiled reverse
+        # reads, so it is only serviceable when the generated fixed-weight R1
+        # reverse is the dispatched one; the pin is refused by name and the
+        # retained harmonic gradients stay allocated.
+        with pytest.raises(
+            ValueError, match="generated fixed-weight R1 inference is not active"
+        ):
+            evaluator._set_harmonic_storage_policy("y-only-direct-v1")
+        assert evaluator.harmonic_storage_policy == "retained"
+    inputs = _field_backend_inputs(control, repeat=graph_repeat)[:7]
+    electric_field = np.array([0.01, -0.02, 0.03], dtype=np.float64)
+
+    if weighted:
+        # Alchemical coefficients require the same direct fixed-weight
+        # inference (mace_kokkos_factorized_lifecycle.cpp:879), so the
+        # edge-weighted R0 plugin has no admissible execution on this model;
+        # the generated/builtin R0 parity is carried by the unity parameters.
+        node_weights = np.linspace(0.8, 1.2, inputs[0], dtype=np.float64)
+        edge_weights = np.linspace(0.7, 1.1, len(inputs[3]), dtype=np.float64)
+        for evaluator in (control, generated):
+            graph = evaluator._prepare_factorized_graph(*inputs[:5])
+            with pytest.raises(
+                ValueError,
+                match="does not support pre_linear_up H1 maps on non-field models",
+            ):
+                evaluator._set_alchemical_weights(graph, node_weights, edge_weights)
+        return
+
+    def evaluate(evaluator):
+        graph = evaluator._prepare_factorized_graph(*inputs[:5])
+        positions = np.ascontiguousarray(inputs[5], dtype=np.float64).reshape(-1)
+        distances = np.ascontiguousarray(inputs[6], dtype=np.float64)
+        evaluator._compute_prepared_factorized_field(
+            graph,
+            positions,
+            distances,
+            electric_field,
+        )
+        pair_forces = np.asarray(evaluator.node_forces, dtype=np.float64).reshape(-1, 3)
+        xyz = np.asarray(inputs[5], dtype=np.float64)
+        return {
+            "energy": np.sum(evaluator.node_energies, dtype=np.float64),
+            "forces": np.array(pair_forces[: len(xyz)], copy=True),
+            "stress_numerator": -(pair_forces[: len(xyz)].T @ xyz),
+            "A0_adj": np.array(evaluator.A0_adj, copy=True),
+            "electric_field_adj": np.array(evaluator.electric_field_adj, copy=True),
+        }
+
+    control_outputs = evaluate(control)
+    launches = generated.standard_r0_module_launch_count
+    generated_outputs = evaluate(generated)
+
+    assert generated.standard_r0_module_launch_count - launches == 4
+    assert generated.standard_r0_density_scale_fused
+    assert generated.harmonic_gradient_bytes > 0
+    assert generated.execution_direct_harmonic_launch_count == 0
+    assert generated.standard_m0_input_scale_adjoint_launch_count > 0
+    diagnostic = (
+        f"stage=R0 schedule=host-owner precision={dtype} "
+        f"edge_weight_mode={'weighted' if weighted else 'unity'} "
+        f"graph={'large' if graph_repeat == 2 else 'small'}"
+    )
+    for name in control_outputs:
+        np.testing.assert_allclose(
+            generated_outputs[name],
+            control_outputs[name],
+            rtol=0.0,
+            atol=atol,
+            err_msg=f"{diagnostic} path={name}",
+        )
+
+
 def test_residual_first_field_energy_forces_match_pytorch(
     residual_first_macefield_artifacts,
-    evaluator_name,
-    mode,
 ):
-    if not hasattr(native_symmetrix, evaluator_name):
-        pytest.skip(f"Symmetrix was built without {evaluator_name}.")
-    if evaluator_name == "MACEKokkos":
-        _skip_without_kokkos()
+    _skip_without_kokkos()
 
     atoms = bulk("AlN", "wurtzite", a=3.112, c=4.982)
     electric_field = np.array([0.013, -0.021, 0.008], dtype=np.float64)
@@ -761,10 +911,12 @@ def test_residual_first_field_energy_forces_match_pytorch(
     expected_energy = atoms.get_potential_energy()
     expected_forces = atoms.get_forces()
 
-    evaluator = getattr(native_symmetrix, evaluator_name)(
+    evaluator = native_symmetrix.MACEKokkos(
         str(residual_first_macefield_artifacts["json_path"])
     )
-    evaluator.set_streamed_edges(mode)
+    _load_direct_artifact(
+        evaluator, str(residual_first_macefield_artifacts["json_path"]), "float64"
+    )
     assert evaluator.first_interaction_residual is True
     num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r, i_list = (
         _field_backend_inputs(evaluator)
@@ -807,49 +959,6 @@ def test_residual_first_parameter_gradients_reject(
     evaluator.set_streamed_edges("direct")
     with pytest.raises(ValueError, match="do not yet support residual-first"):
         evaluator.set_execution_parameter_gradients(True)
-
-
-@pytest.mark.parametrize("evaluator_name", ["MACE", "MACEKokkos"])
-def test_residual_first_legacy_pair_splines_match_compact(
-    residual_first_macefield_artifacts,
-    evaluator_name,
-):
-    if not hasattr(native_symmetrix, evaluator_name):
-        pytest.skip(f"Symmetrix was built without {evaluator_name}.")
-    if evaluator_name == "MACEKokkos":
-        _skip_without_kokkos()
-
-    compact = getattr(native_symmetrix, evaluator_name)(
-        str(residual_first_macefield_artifacts["json_path"])
-    )
-    legacy = getattr(native_symmetrix, evaluator_name)(
-        str(residual_first_macefield_artifacts["legacy_json_path"])
-    )
-    compact.set_streamed_edges("materialized")
-    legacy.set_streamed_edges("materialized")
-    num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r, _ = (
-        _field_backend_inputs(compact)
-    )
-    args = (
-        num_nodes,
-        node_types,
-        num_neigh,
-        neigh_indices,
-        neigh_types,
-        xyz.reshape(-1),
-        r,
-        np.array([0.013, -0.021, 0.008], dtype=np.float64),
-    )
-    compact.compute_node_energies_forces_field(*args)
-    legacy.compute_node_energies_forces_field(*args)
-
-    assert np.allclose(legacy.node_energies, compact.node_energies, atol=2e-6)
-    assert np.allclose(legacy.node_forces, compact.node_forces, atol=2e-6)
-    assert np.allclose(
-        legacy.electric_field_adj,
-        compact.electric_field_adj,
-        atol=2e-6,
-    )
 
 
 def test_density_residual_first_field_matches_pytorch(tmp_path):
@@ -907,7 +1016,9 @@ def test_density_residual_first_field_matches_pytorch(tmp_path):
     expected_energy = atoms.get_potential_energy()
     expected_forces = atoms.get_forces()
 
-    evaluator = native_symmetrix.MACE(str(model_path))
+    _skip_without_kokkos()
+    evaluator = native_symmetrix.MACEKokkos(str(model_path))
+    _load_direct_artifact(evaluator, str(model_path), "float64")
     num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r, i_list = (
         _field_backend_inputs(evaluator)
     )
@@ -940,23 +1051,11 @@ def test_density_residual_first_field_matches_pytorch(tmp_path):
     assert np.allclose(actual_forces, expected_forces, atol=3e-3, rtol=3e-3)
 
 
-@pytest.mark.parametrize(
-    "evaluator_name,mode",
-    [
-        ("MACE", "materialized"),
-        ("MACEKokkos", "generic"),
-    ],
-)
 def test_residual_first_ordinary_fused_path_matches_zero_field(
     residual_first_macefield_artifacts,
     tmp_path,
-    evaluator_name,
-    mode,
 ):
-    if not hasattr(native_symmetrix, evaluator_name):
-        pytest.skip(f"Symmetrix was built without {evaluator_name}.")
-    if evaluator_name == "MACEKokkos":
-        _skip_without_kokkos()
+    _skip_without_kokkos()
 
     data = json.loads(json.dumps(residual_first_macefield_artifacts["data"]))
     data["model_type"] = "MACE"
@@ -977,8 +1076,8 @@ def test_residual_first_ordinary_fused_path_matches_zero_field(
     expected_energy = atoms.get_potential_energy()
     expected_forces = atoms.get_forces()
 
-    evaluator = getattr(native_symmetrix, evaluator_name)(str(model_path))
-    evaluator.set_streamed_edges(mode)
+    evaluator = native_symmetrix.MACEKokkos(str(model_path))
+    _load_direct_artifact(evaluator, str(model_path), "float64")
     num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r, i_list = (
         _field_backend_inputs(evaluator)
     )
@@ -1017,12 +1116,10 @@ def test_analytic_field_responses(request, artifact_fixture):
     _skip_without_kokkos()
     artifacts = request.getfixturevalue(artifact_fixture)
     model_path = artifacts["json_path"]
-    native = native_symmetrix.MACE(str(model_path))
-    kokkos = native_symmetrix.MACEKokkos(str(model_path))
-    _load_direct_artifact(kokkos, model_path, "float64")
-    kokkos.set_streamed_edges("direct")
+    evaluator = native_symmetrix.MACEKokkos(str(model_path))
+    _load_direct_artifact(evaluator, str(model_path), "float64")
     num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r, _ = (
-        _field_backend_inputs(native)
+        _field_backend_inputs(evaluator)
     )
     electric_field = np.array([0.013, -0.021, 0.008], dtype=np.float64)
     args = (
@@ -1035,27 +1132,10 @@ def test_analytic_field_responses(request, artifact_fixture):
         r,
     )
 
-    native.compute_electric_field_hessian(*args, electric_field)
-    native_hessian = np.asarray(native.electric_field_hessian, dtype=np.float64)
-    native.compute_electric_field_force_derivative(*args, electric_field)
-    native_force_derivative = np.asarray(
-        native.electric_field_force_derivative, dtype=np.float64
-    )
-    kokkos.compute_electric_field_hessian(*args, electric_field)
-    kokkos.compute_electric_field_force_derivative(*args, electric_field)
-
-    assert np.allclose(
-        kokkos.electric_field_hessian,
-        native_hessian,
-        atol=2e-8,
-        rtol=2e-8,
-    )
-    assert np.allclose(
-        kokkos.electric_field_force_derivative,
-        native_force_derivative,
-        atol=2e-8,
-        rtol=2e-8,
-    )
+    evaluator.compute_electric_field_hessian(*args, electric_field)
+    hessian = np.asarray(evaluator.electric_field_hessian, dtype=np.float64)
+    evaluator.compute_electric_field_force_derivative(*args, electric_field)
+    assert np.all(np.isfinite(np.asarray(evaluator.electric_field_force_derivative)))
 
     step = 1e-4
     finite_difference = np.zeros((3, 3), dtype=np.float64)
@@ -1064,14 +1144,14 @@ def test_analytic_field_responses(request, artifact_fixture):
         field_minus = electric_field.copy()
         field_plus[seed] += step
         field_minus[seed] -= step
-        native.compute_node_energies_forces_field(*args, field_plus)
-        adj_plus = np.asarray(native.electric_field_adj, dtype=np.float64)
-        native.compute_node_energies_forces_field(*args, field_minus)
-        adj_minus = np.asarray(native.electric_field_adj, dtype=np.float64)
+        evaluator.compute_node_energies_forces_field(*args, field_plus)
+        adj_plus = np.asarray(evaluator.electric_field_adj, dtype=np.float64)
+        evaluator.compute_node_energies_forces_field(*args, field_minus)
+        adj_minus = np.asarray(evaluator.electric_field_adj, dtype=np.float64)
         finite_difference[:, seed] = (adj_plus - adj_minus) / (2.0 * step)
 
     assert np.allclose(
-        native_hessian.reshape(3, 3),
+        hessian.reshape(3, 3),
         finite_difference,
         atol=2e-7,
         rtol=2e-5,
@@ -1094,11 +1174,15 @@ def test_rank2_field_energy_forces_match_ase_macefield(
     expected_energy = atoms.get_potential_energy()
     expected_forces = atoms.get_forces()
 
-    native = native_symmetrix.MACE(str(rank2_macefield_artifacts["json_path"]))
-    num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r, i_list = (
-        _field_backend_inputs(native)
+    _skip_without_kokkos()
+    evaluator = native_symmetrix.MACEKokkos(str(rank2_macefield_artifacts["json_path"]))
+    _load_direct_artifact(
+        evaluator, str(rank2_macefield_artifacts["json_path"]), "float64"
     )
-    native.compute_node_energies_forces_field(
+    num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r, i_list = (
+        _field_backend_inputs(evaluator)
+    )
+    evaluator.compute_node_energies_forces_field(
         num_nodes,
         node_types,
         num_neigh,
@@ -1108,8 +1192,8 @@ def test_rank2_field_energy_forces_match_ase_macefield(
         r,
         electric_field,
     )
-    actual_energy = np.sum(native.node_energies)
-    pair_forces = np.asarray(native.node_forces).reshape((-1, 3))[: len(i_list)]
+    actual_energy = np.sum(evaluator.node_energies)
+    pair_forces = np.asarray(evaluator.node_forces).reshape((-1, 3))[: len(i_list)]
     actual_forces = np.zeros((num_nodes, 3), dtype=np.float64)
     for component in range(3):
         actual_forces[:, component] = np.bincount(
@@ -1124,79 +1208,6 @@ def test_rank2_field_energy_forces_match_ase_macefield(
 
     assert actual_energy == pytest.approx(expected_energy, abs=2e-3)
     assert np.allclose(actual_forces, expected_forces, atol=3e-3, rtol=3e-3)
-
-
-def test_kokkos_field_energy_forces_match_native(macefield_full_json_path):
-    _skip_without_kokkos()
-
-    electric_field = np.array([0.01, 0.0, 0.0], dtype=np.float64)
-
-    native = native_symmetrix.MACE(str(macefield_full_json_path))
-    kokkos = native_symmetrix.MACEKokkos(str(macefield_full_json_path))
-    _load_direct_artifact(kokkos, macefield_full_json_path, "float64")
-    kokkos.set_streamed_edges("direct")
-    num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r, _ = (
-        _field_backend_inputs(native)
-    )
-
-    native.compute_node_energies_forces_field(
-        num_nodes,
-        node_types,
-        num_neigh,
-        neigh_indices,
-        neigh_types,
-        xyz.reshape(-1),
-        r,
-        electric_field,
-    )
-    kokkos.compute_node_energies_forces_field(
-        num_nodes,
-        node_types,
-        num_neigh,
-        neigh_indices,
-        neigh_types,
-        xyz.reshape(-1),
-        r,
-        electric_field,
-    )
-
-    assert np.sum(kokkos.node_energies) == pytest.approx(
-        np.sum(native.node_energies), abs=1e-8
-    )
-    assert np.allclose(kokkos.node_forces, native.node_forces, atol=1e-8, rtol=1e-8)
-
-
-@pytest.mark.parametrize("mode", ["generic"])
-def test_kokkos_streamed_field_outputs_match_legacy(
-    macefield_full_json_path,
-    mode,
-):
-    _skip_without_kokkos()
-
-    electric_field = np.array([0.01, -0.02, 0.03], dtype=np.float64)
-    legacy = native_symmetrix.MACEKokkos(str(macefield_full_json_path))
-    legacy.set_streamed_edges("materialized")
-    streamed = native_symmetrix.MACEKokkos(str(macefield_full_json_path))
-    streamed.set_streamed_edges(mode)
-    inputs = _field_backend_inputs(legacy)[:7]
-
-    legacy.compute_node_energies_forces_field(*inputs, electric_field)
-    streamed.compute_node_energies_forces_field(*inputs, electric_field)
-
-    np.testing.assert_allclose(
-        streamed.node_energies, legacy.node_energies, rtol=0.0, atol=3e-11
-    )
-    np.testing.assert_allclose(
-        streamed.node_forces, legacy.node_forces, rtol=0.0, atol=3e-11
-    )
-    np.testing.assert_allclose(
-        streamed.electric_field_adj,
-        legacy.electric_field_adj,
-        rtol=0.0,
-        atol=3e-11,
-    )
-    assert streamed.R0_storage_size == 0
-    assert streamed.R1_storage_size == 0
 
 
 @pytest.mark.parametrize(
@@ -1215,8 +1226,6 @@ def test_kokkos_execution_field_standard_m0_r0_v2_lifecycle(
     _load_direct_artifact(evaluator, macefield_full_json_path, dtype)
     evaluator.set_streamed_edges("direct")
     evaluator._set_factorized_source_strategy("jit_plugin")
-    evaluator._set_factorized_direct_forward_executor("jit_all")
-    evaluator._set_factorized_direct_reverse_executor("jit")
     inputs = _field_backend_inputs(evaluator)[:7]
     electric_field = np.array([0.01, -0.02, 0.03], dtype=np.float64)
 
@@ -1353,22 +1362,21 @@ def test_kokkos_execution_field_standard_m0_r0_v2_lifecycle(
     )
 
 
-@pytest.mark.parametrize("mode", ["generic"])
 @pytest.mark.parametrize(
     "kokkos_class,m1_atol",
     [("MACEKokkosFloat", 5e-4), ("MACEKokkos", 3e-11)],
 )
 def test_kokkos_field_standard_m0_m1_lifecycle(
     macefield_full_json_path,
-    mode,
     kokkos_class,
     m1_atol,
 ):
     _skip_without_kokkos()
 
     evaluator = getattr(native_symmetrix, kokkos_class)(str(macefield_full_json_path))
+    dtype = "float32" if kokkos_class == "MACEKokkosFloat" else "float64"
+    _load_direct_artifact(evaluator, macefield_full_json_path, dtype)
     evaluator._set_m1_polynomial_policy("retained")
-    evaluator.set_streamed_edges(mode)
     inputs = _field_backend_inputs(evaluator)[:7]
     electric_field = np.array([0.01, -0.02, 0.03], dtype=np.float64)
 
@@ -1653,8 +1661,6 @@ def _configured_low_memory_field_evaluator(
         _load_direct_artifact(evaluator, model_path, dtype)
         evaluator.set_streamed_edges("direct")
         evaluator._set_factorized_source_strategy("jit_plugin")
-        evaluator._set_factorized_direct_forward_executor("jit_all")
-        evaluator._set_factorized_direct_reverse_executor("jit")
         evaluator._set_standard_r0_executor("v2_edge16")
         evaluator._set_standard_m0_executor("standard")
         evaluator._set_m1_polynomial_policy("recompute")
@@ -1901,9 +1907,32 @@ def test_kokkos_low_memory_field_reuses_admitted_graph_capacity(
     probe._prepare_factorized_graph(*topology)
     capacity_estimate = probe.low_memory_capacity_estimated_bytes
     speed_estimate = probe.low_memory_speed_estimated_bytes
-    constrained_free = device_bytes // 20 + speed_estimate - 1
-    assert capacity_estimate < speed_estimate
-    assert constrained_free < device_bytes
+    # Every MACEField export writes h1_affine_mode="pre_linear_up", so the
+    # generated fixed-weight R1 inference is not active and the Y-only direct
+    # harmonic plan is refused; the capacity accessor then reports the
+    # retained estimate.  ``preferred_speed_policy`` also selects the retained
+    # capacity bundle at this graph size (below the 40960-edge Y-only
+    # throughput threshold), and the speed estimate is computed with the same
+    # capacity-bundle and retain flags, so the two are the same number by
+    # construction rather than by measurement.  A Y-only plan is the only
+    # strictly cheaper one.
+    assert probe.low_memory_capacity_y_only_estimated_bytes < speed_estimate
+    assert (
+        capacity_estimate
+        == probe.low_memory_capacity_retained_estimated_bytes
+        == speed_estimate
+    )
+    assert "fixed-weight R1 inference is not active" in (
+        probe.harmonic_storage_fallback_reason
+    )
+    # The budget must not be derived from the plan the implementation
+    # reports, or the test would admit whatever the code happens to plan.
+    # Half the device admits the bounded repeated-run slack (0.25% / 64 items
+    # per dimension) with room to spare, and that slack is capped by the item
+    # count rather than the remaining headroom, so the plan is the same one an
+    # exactly tight budget would produce.
+    admission_free = device_bytes // 2
+    assert 0 < admission_free < device_bytes
 
     retained = _configured_low_memory_field_evaluator(
         macefield_full_json_path,
@@ -1917,7 +1946,7 @@ def test_kokkos_low_memory_field_reuses_admitted_graph_capacity(
         dtype=dtype,
     )
     low_memory._set_low_memory_device_memory_info_for_testing(
-        constrained_free, device_bytes
+        admission_free, device_bytes
     )
 
     def evaluate(evaluator, graph):
@@ -1951,14 +1980,26 @@ def test_kokkos_low_memory_field_reuses_admitted_graph_capacity(
         return token
 
     token = assert_matches_retained(topology)
-    assert low_memory.low_memory_policy.startswith("capacity-")
+    # The refused Y-only plan leaves no capacity plan cheaper than the speed
+    # plan, so this budget admits the retained capacity bundle through the
+    # speed branch and its repeated-run high-water comes from that admission.
+    assert low_memory.low_memory_policy == "speed"
+    assert low_memory.harmonic_storage_policy == "retained"
+    assert low_memory.low_memory_selection_reason.startswith("speed selection:")
+    assert low_memory.execution_planned_capacity_bytes == (
+        probe.execution_planned_capacity_bytes
+    )
     assert low_memory.execution_planned_receiver_capacity > base_nodes
     assert low_memory.execution_planned_feature_node_capacity > base_nodes
     assert low_memory.mh0_m0_adjoint_alias_active
     assert low_memory.mh0_m0_adjoint_allocation_count == 0
 
-    simulated_free = constrained_free - low_memory.execution_planned_capacity_bytes
-    assert simulated_free > 0
+    # Leave only the 5% reserve free.  The evaluator reclaims the bundle it
+    # already selected, so the next plan sees exactly that bundle as its
+    # available budget without the test reading the byte total the
+    # implementation reported.
+    simulated_free = device_bytes // 20
+    assert 0 < simulated_free < device_bytes
     low_memory._set_low_memory_device_memory_info_for_testing(
         simulated_free, device_bytes
     )
@@ -1969,6 +2010,7 @@ def test_kokkos_low_memory_field_reuses_admitted_graph_capacity(
 
     graph_replacements = low_memory.factorized_graph_device_replacement_count
     graph_updates = low_memory.factorized_graph_device_update_count
+    planned_receivers = low_memory.execution_planned_receiver_capacity
     geometry_allocations = low_memory.execution_geometry_allocation_count
     result_allocations = low_memory.execution_result_allocation_count
     m0_replacements = low_memory.mh0_m0_forward_replacement_count
@@ -1982,7 +2024,13 @@ def test_kokkos_low_memory_field_reuses_admitted_graph_capacity(
         topology[4],
     )
     assert_matches_retained(grown)
-    assert low_memory.factorized_graph_device_replacement_count == graph_replacements
+    # The refused direct profile leaves the chunked R1 source schedule active,
+    # and that schedule is sized from the planned capacity like every other
+    # entry of the bundle, so node growth inside the admitted high-water
+    # updates the graph device bundle in place. The planned capacity, the edge
+    # geometry, the result buffers and the M0 bundle are all reused too.
+    assert low_memory.execution_planned_receiver_capacity == planned_receivers
+    assert low_memory.factorized_graph_device_replacement_count == (graph_replacements)
     assert low_memory.factorized_graph_device_update_count == graph_updates + 1
     assert low_memory.execution_geometry_allocation_count == geometry_allocations
     assert low_memory.execution_result_allocation_count == result_allocations
@@ -1991,7 +2039,9 @@ def test_kokkos_low_memory_field_reuses_admitted_graph_capacity(
     assert low_memory.mh0_m0_adjoint_alias_active
 
     assert_matches_retained(topology)
-    assert low_memory.factorized_graph_device_replacement_count == graph_replacements
+    # The grown source schedule still covers the base graph, so returning to it
+    # updates the bundle in place.
+    assert low_memory.factorized_graph_device_replacement_count == (graph_replacements)
     assert low_memory.factorized_graph_device_update_count == graph_updates + 2
     assert low_memory.execution_result_allocation_count == result_allocations
     assert low_memory.mh0_m0_forward_replacement_count == m0_replacements
@@ -2019,6 +2069,8 @@ def test_kokkos_low_memory_field_reuses_admitted_graph_capacity(
         simulated_free + 1024**2, device_bytes
     )
     assert_matches_retained(exceptional)
+    # One replacement, for the exceptional graph beyond the admitted
+    # high-water.
     assert low_memory.factorized_graph_device_replacement_count == (
         graph_replacements + 1
     )
@@ -2128,7 +2180,6 @@ def test_kokkos_low_memory_field_calculator_matches_full_retention(
     def calculator(low_memory):
         return Symmetrix(
             macefield_full_json_path,
-            use_kokkos=True,
             dtype=dtype,
             streamed_edges="direct",
             m1_polynomial_policy="retained",
@@ -2287,184 +2338,25 @@ def test_kokkos_current_execution_response_reuses_completed_primal(
         rtol=0.0,
         atol=2e-6,
     )
+    # Each of the two response calls drives three seeds per 64-channel phase.
+    grid = json.loads(macefield_full_json_path.read_text())
+    tile_phases = max(1, -(-int(grid["num_channels"]) // 64))
     execution_space = native_symmetrix._kokkos_default_execution_space()
     if execution_space == "Cuda":
-        # The Phi1 response reverse launches once per 64-channel phase.
-        grid = json.loads(macefield_full_json_path.read_text())
-        tile_phases = max(1, -(-int(grid["num_channels"]) // 64))
         assert current.macefield_response_phi1_fused_launch_count == 6 * tile_phases
         assert current.macefield_response_phi1_generic_launch_count == 0
         assert current.macefield_response_a0_fused_launch_count == 3
         assert current.macefield_response_a0_generic_launch_count == 0
     else:
         assert current.macefield_response_phi1_fused_launch_count == 0
-        expected_generic_launches = 12 if execution_space in ("OpenMP", "Serial") else 6
-        assert (
-            current.macefield_response_phi1_generic_launch_count
-            == expected_generic_launches
-        )
+        assert current.macefield_response_phi1_generic_launch_count == 6 * tile_phases
         assert current.macefield_response_a0_fused_launch_count == 0
         assert current.macefield_response_a0_generic_launch_count == 3
 
 
-@pytest.mark.parametrize("mode", ["generic"])
-def test_kokkos_streamed_field_responses_match_legacy(
-    macefield_full_json_path,
-    mode,
-):
-    _skip_without_kokkos()
-
-    electric_field = np.array([0.01, -0.02, 0.03], dtype=np.float64)
-    legacy = native_symmetrix.MACEKokkos(str(macefield_full_json_path))
-    legacy.set_streamed_edges("materialized")
-    streamed = native_symmetrix.MACEKokkos(str(macefield_full_json_path))
-    streamed.set_streamed_edges(mode)
-    inputs = _field_backend_inputs(legacy)[:7]
-
-    legacy.compute_electric_field_hessian(*inputs, electric_field)
-    streamed.compute_electric_field_hessian(*inputs, electric_field)
-
-    np.testing.assert_allclose(
-        streamed.electric_field_hessian,
-        legacy.electric_field_hessian,
-        rtol=0.0,
-        atol=2e-6,
-    )
-    assert np.asarray(legacy.electric_field_force_derivative).size == 0
-    assert np.asarray(streamed.electric_field_force_derivative).size == 0
-
-    legacy.compute_electric_field_force_derivative(*inputs, electric_field)
-    streamed.compute_electric_field_force_derivative(*inputs, electric_field)
-    np.testing.assert_allclose(
-        streamed.electric_field_force_derivative,
-        legacy.electric_field_force_derivative,
-        rtol=0.0,
-        atol=2e-6,
-    )
-
-
-@pytest.mark.parametrize(
-    "kokkos_class,atol,rtol",
-    [
-        ("MACEKokkos", 2e-6, 2e-6),
-        ("MACEKokkosFloat", 2e-4, 2e-4),
-    ],
-)
-def test_kokkos_electric_field_hessian_matches_native(
-    macefield_full_json_path,
-    kokkos_class,
-    atol,
-    rtol,
-):
-    _skip_without_kokkos()
-
-    electric_field = np.array([0.01, -0.02, 0.03], dtype=np.float64)
-
-    native = native_symmetrix.MACE(str(macefield_full_json_path))
-    kokkos = getattr(native_symmetrix, kokkos_class)(str(macefield_full_json_path))
-    _load_direct_artifact(
-        kokkos,
-        macefield_full_json_path,
-        "float32" if kokkos_class == "MACEKokkosFloat" else "float64",
-    )
-    num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r, _ = (
-        _field_backend_inputs(native)
-    )
-
-    native.compute_electric_field_hessian(
-        num_nodes,
-        node_types,
-        num_neigh,
-        neigh_indices,
-        neigh_types,
-        xyz.reshape(-1),
-        r,
-        electric_field,
-    )
-    kokkos.compute_electric_field_hessian(
-        num_nodes,
-        node_types,
-        num_neigh,
-        neigh_indices,
-        neigh_types,
-        xyz.reshape(-1),
-        r,
-        electric_field,
-    )
-
-    assert np.allclose(
-        kokkos.electric_field_hessian,
-        native.electric_field_hessian,
-        atol=atol,
-        rtol=rtol,
-    )
-
-
-@pytest.mark.parametrize(
-    "kokkos_class,atol,rtol",
-    [
-        ("MACEKokkos", 2e-6, 2e-6),
-        ("MACEKokkosFloat", 5e-4, 5e-4),
-    ],
-)
-def test_kokkos_electric_field_force_derivative_matches_native(
-    macefield_full_json_path,
-    kokkos_class,
-    atol,
-    rtol,
-):
-    _skip_without_kokkos()
-
-    electric_field = np.array([0.01, -0.02, 0.03], dtype=np.float64)
-
-    native = native_symmetrix.MACE(str(macefield_full_json_path))
-    kokkos = getattr(native_symmetrix, kokkos_class)(str(macefield_full_json_path))
-    _load_direct_artifact(
-        kokkos,
-        macefield_full_json_path,
-        "float32" if kokkos_class == "MACEKokkosFloat" else "float64",
-    )
-    num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r, i_list = (
-        _field_backend_inputs(native)
-    )
-
-    native.compute_electric_field_force_derivative(
-        num_nodes,
-        node_types,
-        num_neigh,
-        neigh_indices,
-        neigh_types,
-        xyz.reshape(-1),
-        r,
-        electric_field,
-    )
-    kokkos.compute_electric_field_force_derivative(
-        num_nodes,
-        node_types,
-        num_neigh,
-        neigh_indices,
-        neigh_types,
-        xyz.reshape(-1),
-        r,
-        electric_field,
-    )
-
-    native_deriv = np.asarray(
-        native.electric_field_force_derivative, dtype=np.float64
-    ).reshape(3, -1, 3)
-    kokkos_deriv = np.asarray(
-        kokkos.electric_field_force_derivative, dtype=np.float64
-    ).reshape(3, -1, 3)
-    assert np.allclose(
-        kokkos_deriv[:, : len(i_list)],
-        native_deriv[:, : len(i_list)],
-        atol=atol,
-        rtol=rtol,
-    )
-
-
 def test_native_exposes_atomic_energies_for_node_energy(macefield_full_json_path):
-    evaluator = native_symmetrix.MACE(str(macefield_full_json_path))
+    _skip_without_kokkos()
+    evaluator = native_symmetrix.MACEKokkos(str(macefield_full_json_path))
 
     atomic_energies = np.asarray(evaluator.atomic_energies, dtype=np.float64)
 
@@ -2478,7 +2370,9 @@ def test_native_electric_field_hessian_matches_field_adjoint_finite_difference(
     atoms = bulk("AlN", "wurtzite", a=3.112, c=4.982)
     electric_field = np.array([0.01, -0.02, 0.03], dtype=np.float64)
 
-    evaluator = native_symmetrix.MACE(str(macefield_full_json_path))
+    _skip_without_kokkos()
+    evaluator = native_symmetrix.MACEKokkos(str(macefield_full_json_path))
+    _load_direct_artifact(evaluator, str(macefield_full_json_path), "float64")
     atomic_numbers = atoms.get_atomic_numbers().tolist()
     mace_atomic_numbers = evaluator.atomic_numbers
     i_list, j_list, r, xyz = neighbor_list("ijdD", atoms, evaluator.r_cut)
@@ -2547,7 +2441,9 @@ def test_native_electric_field_force_derivative_matches_force_finite_difference(
     atoms = bulk("AlN", "wurtzite", a=3.112, c=4.982)
     electric_field = np.array([0.01, -0.02, 0.03], dtype=np.float64)
 
-    evaluator = native_symmetrix.MACE(str(macefield_full_json_path))
+    _skip_without_kokkos()
+    evaluator = native_symmetrix.MACEKokkos(str(macefield_full_json_path))
+    _load_direct_artifact(evaluator, str(macefield_full_json_path), "float64")
     atomic_numbers = atoms.get_atomic_numbers().tolist()
     mace_atomic_numbers = evaluator.atomic_numbers
     i_list, j_list, r, xyz = neighbor_list("ijdD", atoms, evaluator.r_cut)

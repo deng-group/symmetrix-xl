@@ -1,20 +1,14 @@
 #include "device_backend.hpp"
 #include "spherical_harmonic_device.hpp"
 
+#include <KokkosKernels_config.h>
+
 #include <algorithm>
 #include <cctype>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
-
-#ifdef KOKKOS_ENABLE_CUDA
-#include <cuda_runtime_api.h>
-#endif
-
-#ifdef KOKKOS_ENABLE_HIP
-#include <KokkosKernels_config.h>
-#include <hip/hip_runtime_api.h>
-#endif
+#include <mutex>
 
 namespace {
 
@@ -53,72 +47,28 @@ std::string compiler_version()
 } // namespace
 
 #ifdef KOKKOS_ENABLE_CUDA
-void DeviceBackendTraits<Kokkos::Cuda>::check_status(
-    const std::int32_t status, const char* operation)
+// Device properties are immutable for the process lifetime, and the
+// runtime/driver versions are process constants, so the per-ordinal probe
+// runs once and every later call reuses the cached values. Per-evaluation
+// callers (the result-marshaling path) previously paid the full
+// cudaGetDeviceProperties query on every call.
+struct CachedCudaDevice {
+    std::mutex mutex;
+    int device = -1;
+    cudaDeviceProp properties{};
+    int runtime = 0;
+    int driver = 0;
+    bool queried = false;
+};
+
+CachedCudaDevice& cached_cuda_device()
 {
-    if (status != static_cast<std::int32_t>(cudaSuccess))
-        throw std::runtime_error(
-            std::string(operation)+": "
-            +cudaGetErrorString(static_cast<cudaError_t>(status)));
+    static CachedCudaDevice cache;
+    return cache;
 }
-
-namespace symmetrix::execution {
-
-CudaDeviceGuard::CudaDeviceGuard(const int requested_device)
-{
-    DeviceBackendTraits<Kokkos::Cuda>::check_status(
-        static_cast<std::int32_t>(cudaGetDevice(&previous_device_)),
-        "Querying the caller CUDA device");
-    if (previous_device_ != requested_device) {
-        DeviceBackendTraits<Kokkos::Cuda>::check_status(
-            static_cast<std::int32_t>(cudaSetDevice(requested_device)),
-            "Selecting the Execution CUDA plugin device");
-        restore_ = true;
-    }
-}
-
-CudaDeviceGuard::~CudaDeviceGuard()
-{
-    if (restore_)
-        static_cast<void>(cudaSetDevice(previous_device_));
-}
-
-} // namespace symmetrix::execution
 #endif
 
-#ifdef KOKKOS_ENABLE_HIP
-void DeviceBackendTraits<Kokkos::HIP>::check_status(
-    const std::int32_t status, const char* operation)
-{
-    if (status != static_cast<std::int32_t>(hipSuccess))
-        throw std::runtime_error(
-            std::string(operation)+": "
-            +hipGetErrorString(static_cast<hipError_t>(status)));
-}
 
-namespace symmetrix::execution {
-
-HipDeviceGuard::HipDeviceGuard(const int requested_device)
-{
-    DeviceBackendTraits<Kokkos::HIP>::check_status(
-        static_cast<std::int32_t>(hipGetDevice(&previous_device_)),
-        "Querying the caller HIP device");
-    if (previous_device_ != requested_device) {
-        DeviceBackendTraits<Kokkos::HIP>::check_status(
-            static_cast<std::int32_t>(hipSetDevice(requested_device)),
-            "Selecting the Execution HIP plugin device");
-        restore_ = true;
-    }
-}
-
-HipDeviceGuard::~HipDeviceGuard()
-{
-    if (restore_)
-        static_cast<void>(hipSetDevice(previous_device_));
-}
-
-} // namespace symmetrix::execution
-#endif
 
 HipAgentTarget normalize_hip_agent_target(const std::string& target)
 {
@@ -163,14 +113,27 @@ DeviceExecutionEnvironment execution_device_execution_environment()
     if (!result.available)
         return result;
     int device = -1;
-    cudaDeviceProp properties{};
-    int runtime = 0;
-    int driver = 0;
-    if (cudaGetDevice(&device) != cudaSuccess
-        || cudaGetDeviceProperties(&properties, device) != cudaSuccess)
+    if (cudaGetDevice(&device) != cudaSuccess)
         return result;
-    cudaRuntimeGetVersion(&runtime);
-    cudaDriverGetVersion(&driver);
+    auto& cache = cached_cuda_device();
+    const std::lock_guard<std::mutex> guard(cache.mutex);
+    if (!cache.queried || cache.device != device) {
+        cudaDeviceProp properties{};
+        int runtime = 0;
+        int driver = 0;
+        if (cudaGetDeviceProperties(&properties, device) != cudaSuccess)
+            return result;
+        cudaRuntimeGetVersion(&runtime);
+        cudaDriverGetVersion(&driver);
+        cache.device = device;
+        cache.properties = properties;
+        cache.runtime = runtime;
+        cache.driver = driver;
+        cache.queried = true;
+    }
+    const cudaDeviceProp& properties = cache.properties;
+    const int runtime = cache.runtime;
+    const int driver = cache.driver;
     result.device_ordinal = device;
     result.device_name = properties.name;
     result.architecture = "sm_" + std::to_string(properties.major)

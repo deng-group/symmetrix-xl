@@ -85,6 +85,7 @@ void MACEKokkos<Precision>::reduce_node_forces(
                         }
                     }
                 });
+            compose_model_forces(num_nodes);
             return;
         }
     }
@@ -104,6 +105,21 @@ void MACEKokkos<Precision>::reduce_node_forces(
                     &reduced_forces(3*receiver+component), -force);
             }
         });
+    compose_model_forces(num_nodes);
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::reduce_forces(
+    const std::uint64_t graph_generation)
+{
+    reduce_prepared_node_forces(graph_generation);
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::reduce_stress(
+    const double volume, const std::uint64_t graph_generation)
+{
+    reduce_prepared_stress(volume, graph_generation);
 }
 
 template <typename Precision>
@@ -115,10 +131,18 @@ void MACEKokkos<Precision>::reduce_prepared_node_forces(
         || graph_generation != factorized_prepared_graph_generation)
         throw std::invalid_argument(
             "Atom-force reduction requires the current completed Execution R1 graph.");
+    if (direct_foundation_pipeline_enabled) {
+        reduce_foundation_pipeline_atom_forces(graph_generation);
+        compose_model_forces(
+            static_cast<int>(execution_prepared_node_types.extent(0)));
+        return;
+    }
     if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active) {
         if (!single_layer_tiled_outputs_ready)
             throw std::logic_error(
                 "Single-layer tiled atom forces are not ready.");
+        compose_model_forces(
+            static_cast<int>(execution_prepared_node_types.extent(0)));
         return;
     }
     reduce_node_forces(
@@ -128,30 +152,463 @@ void MACEKokkos<Precision>::reduce_prepared_node_forces(
 }
 
 template <typename Precision>
-void MACEKokkos<Precision>::reduce_prepared_all_interactions_node_forces(
+void MACEKokkos<Precision>::reduce_foundation_pipeline_atom_forces_window(
+    const std::uint64_t graph_generation, const int row_begin,
+    const int row_count, const int edge_base, const bool zero)
+{
+    if (graph_generation == 0
+        || graph_generation != factorized_prepared_graph_generation)
+        throw std::invalid_argument(
+            "Atom-force reduction requires the current prepared Execution "
+            "R1 graph.");
+    validate_foundation_pipeline_active_stream(graph_generation, false);
+    const std::size_t feature_rows = 3*static_cast<std::size_t>(
+        std::max(execution_prepared_num_feature_nodes,
+            static_cast<int>(execution_prepared_node_types.extent(0))));
+    if (atom_forces.extent(0) != feature_rows)
+        Kokkos::realloc(atom_forces, feature_rows);
+    if (zero)
+        Kokkos::deep_copy(factorized_execution_space, atom_forces, 0.0);
+    const auto reduced_forces = atom_forces;
+    const auto row_to_node = foundation_pipeline_row_to_node;
+    const auto receiver_features = execution_prepared_receiver_feature_indices;
+    const auto receiver_offsets = foundation_pipeline_receiver_offsets;
+    const auto neigh_indices = foundation_pipeline_active_neigh_indices;
+    const auto compact_forces = foundation_pipeline_directed_forces;
+    Kokkos::parallel_for(
+        "MACEKokkos::reduce_foundation_pipeline_atom_forces_window",
+        Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+            factorized_execution_space, row_begin, row_begin+row_count),
+        KOKKOS_LAMBDA (const int row) {
+            // The row owns a receiver index; its force row is that
+            // receiver's feature node. Every per-edge view is indexed by
+            // the tile-local edge.
+            const int receiver = receiver_features(row_to_node(row));
+            double sum[3] = {0.0, 0.0, 0.0};
+            const int begin = receiver_offsets(row)-edge_base;
+            const int end = receiver_offsets(row+1)-edge_base;
+            for (int edge=begin; edge<end; ++edge) {
+                const int source = neigh_indices(edge);
+                for (int component=0; component<3; ++component) {
+                    const double force = static_cast<double>(
+                        compact_forces(3*edge+component));
+                    Kokkos::atomic_add(
+                        &reduced_forces(3*source+component), force);
+                    sum[component] += force;
+                }
+            }
+            for (int component=0; component<3; ++component)
+                Kokkos::atomic_add(
+                    &reduced_forces(3*receiver+component), -sum[component]);
+        });
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::reduce_foundation_pipeline_atom_forces(
     const std::uint64_t graph_generation)
 {
-    if (streamed_edges != MACEStreamedEdgesMode::generic
-        || graph_generation == 0
-        || graph_generation != all_interactions_prepared_graph_generation
-        || graph_generation != all_interactions_completed_graph_generation)
+    if (graph_generation == 0
+        || graph_generation != factorized_completed_evaluation_graph_generation
+        || graph_generation != factorized_prepared_graph_generation)
         throw std::invalid_argument(
-            "Atom-force reduction requires the current completed streamed all graph.");
-    const auto active_sources = Kokkos::subview(
-        all_interactions_active_neigh_indices,
-        Kokkos::make_pair(
-            std::size_t(0),
-            static_cast<std::size_t>(all_interactions_active_edge_count)));
-    const auto active_receivers = Kokkos::subview(
-        all_interactions_active_edge_receivers,
-        Kokkos::make_pair(
-            std::size_t(0),
-            static_cast<std::size_t>(all_interactions_active_edge_count)));
-    reduce_node_forces(
-        static_cast<int>(all_interactions_candidate_node_types.extent(0)),
-        active_receivers,
-        active_sources);
+            "Atom-force reduction requires the current completed Execution R1 graph.");
+    validate_foundation_pipeline_active_stream(graph_generation, true);
+    const int num_nodes =
+        static_cast<int>(execution_prepared_node_types.extent(0));
+    // Directed forces scatter to source rows, so the buffer spans every
+    // feature node; ghost sources own rows beyond the receiver count.
+    const std::size_t feature_rows = 3*static_cast<std::size_t>(
+        std::max(execution_prepared_num_feature_nodes, num_nodes));
+#if defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (std::is_same_v<
+            decltype(factorized_execution_space), Kokkos::Cuda>) {
+        if (atom_forces.extent(0) != feature_rows)
+            throw std::logic_error(
+                "Foundation pipeline atom forces were not finalized.");
+        return;
+    }
+#endif
+#if defined(KOKKOS_ENABLE_HIP)
+    if constexpr (std::is_same_v<
+            decltype(factorized_execution_space), Kokkos::HIP>) {
+        if (atom_forces.extent(0) != feature_rows)
+            throw std::logic_error(
+                "Foundation pipeline atom forces were not finalized.");
+        return;
+    }
+#endif
+    if (atom_forces.extent(0) != feature_rows)
+        Kokkos::realloc(atom_forces, feature_rows);
+    Kokkos::deep_copy(factorized_execution_space, atom_forces, 0.0);
+    const auto reduced_forces = atom_forces;
+    const auto row_to_node = foundation_pipeline_row_to_node;
+    const auto receiver_features = execution_prepared_receiver_feature_indices;
+    const auto receiver_offsets = foundation_pipeline_receiver_offsets;
+    const auto neigh_indices = foundation_pipeline_active_neigh_indices;
+    const auto compact_forces = foundation_pipeline_directed_forces;
+    // When a deterministic reverse variant is loaded, use single-writer
+    // ordered accumulation per feature node over the sorted source-row index
+    // (mirroring CUDA's foundation_pipeline_forces_ordered_kernel) so host
+    // OpenMP runs are bitwise repeatable in both FP32 and FP64.
+    if (foundation_pipeline_deterministic_variant_loaded()
+        && foundation_pipeline_source_row_offsets.extent(0)
+            > static_cast<std::size_t>(num_nodes)) {
+        const int num_features = static_cast<int>(feature_rows/3);
+        const auto node_to_row = foundation_pipeline_node_to_row;
+        const auto source_row_offsets = foundation_pipeline_source_row_offsets;
+        const auto source_row_edges = foundation_pipeline_source_row_edges;
+        Kokkos::parallel_for(
+            "MACEKokkos::reduce_foundation_pipeline_atom_forces_ordered",
+            Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+                factorized_execution_space, 0, num_features),
+            KOKKOS_LAMBDA (const int feature) {
+                const int row = node_to_row(feature);
+                double fx = 0.0;
+                double fy = 0.0;
+                double fz = 0.0;
+                if (row >= 0) {
+                    const int in_begin = source_row_offsets(row);
+                    const int in_end = source_row_offsets(row+1);
+                    for (int slot=in_begin; slot<in_end; ++slot) {
+                        const int edge = source_row_edges(slot);
+                        fx += static_cast<double>(compact_forces(3*edge));
+                        fy += static_cast<double>(compact_forces(3*edge+1));
+                        fz += static_cast<double>(compact_forces(3*edge+2));
+                    }
+                    const int out_begin = receiver_offsets(row);
+                    const int out_end = receiver_offsets(row+1);
+                    for (int edge=out_begin; edge<out_end; ++edge) {
+                        fx -= static_cast<double>(compact_forces(3*edge));
+                        fy -= static_cast<double>(compact_forces(3*edge+1));
+                        fz -= static_cast<double>(compact_forces(3*edge+2));
+                    }
+                } else {
+                    const int edges = receiver_offsets(num_nodes);
+                    for (int edge=0; edge<edges; ++edge) {
+                        if (neigh_indices(edge) == feature) {
+                            fx += static_cast<double>(compact_forces(3*edge));
+                            fy += static_cast<double>(compact_forces(3*edge+1));
+                            fz += static_cast<double>(compact_forces(3*edge+2));
+                        }
+                    }
+                }
+                reduced_forces(3*feature) = fx;
+                reduced_forces(3*feature+1) = fy;
+                reduced_forces(3*feature+2) = fz;
+            });
+        return;
+    }
+    Kokkos::parallel_for(
+        "MACEKokkos::reduce_foundation_pipeline_atom_forces",
+        Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+            factorized_execution_space, 0, num_nodes),
+        KOKKOS_LAMBDA (const int row) {
+            // A row owns a receiver index; its force row is that receiver's
+            // feature node, which differs from the index once receivers are a
+            // subset of the feature nodes.
+            const int receiver = receiver_features(row_to_node(row));
+            double sum[3] = {0.0, 0.0, 0.0};
+            const int begin = receiver_offsets(row);
+            const int end = receiver_offsets(row+1);
+            for (int edge=begin; edge<end; ++edge) {
+                const int source = neigh_indices(edge);
+                for (int component=0; component<3; ++component) {
+                    const double force = static_cast<double>(
+                        compact_forces(3*edge+component));
+                    Kokkos::atomic_add(
+                        &reduced_forces(3*source+component), force);
+                    sum[component] += force;
+                }
+            }
+            for (int component=0; component<3; ++component)
+                Kokkos::atomic_add(
+                    &reduced_forces(3*receiver+component), -sum[component]);
+        });
 }
+
+namespace {
+
+// One cooperative traversal produces all nine unsymmetrized native stress
+// components: per compact edge the packed direction and radius are widened
+// to double before multiplication, products accumulate in double with the
+// existing component order and per-row ascending edge order, and the
+// -1/volume scale applies per term (so power-of-two volume ratios rescale
+// exactly).
+template <typename ExecutionSpace, typename Precision>
+struct FoundationPipelineStressFunctor {
+    using execution_space = ExecutionSpace;
+    struct value_type {
+        double component[9];
+    };
+    Kokkos::View<const int*> receiver_offsets;
+    Kokkos::View<const Precision*> geometry;
+    Kokkos::View<const Precision*> compact_forces;
+    double scale;
+    // A tiled fold walks its own rows; every per-edge view is indexed by the
+    // tile-local edge, so the segment's global offsets are rebased.
+    int row_begin = 0;
+    int edge_base = 0;
+    KOKKOS_INLINE_FUNCTION
+    void operator()(const int row, value_type& value) const {
+        const int begin = receiver_offsets(row_begin+row)-edge_base;
+        const int end = receiver_offsets(row_begin+row+1)-edge_base;
+        for (int edge=begin; edge<end; ++edge) {
+            const double displacement[3] = {
+                static_cast<double>(geometry(4*edge))
+                    *static_cast<double>(geometry(4*edge+3)),
+                static_cast<double>(geometry(4*edge+1))
+                    *static_cast<double>(geometry(4*edge+3)),
+                static_cast<double>(geometry(4*edge+2))
+                    *static_cast<double>(geometry(4*edge+3))};
+            const double force[3] = {
+                static_cast<double>(compact_forces(3*edge)),
+                static_cast<double>(compact_forces(3*edge+1)),
+                static_cast<double>(compact_forces(3*edge+2))};
+            for (int force_component=0; force_component<3; ++force_component)
+                for (int vector_component=0; vector_component<3;
+                     ++vector_component)
+                    value.component[force_component*3+vector_component] +=
+                        scale*force[force_component]
+                            *displacement[vector_component];
+        }
+    }
+    KOKKOS_INLINE_FUNCTION
+    void join(value_type& destination, const value_type& source) const {
+        for (int component=0; component<9; ++component)
+            destination.component[component] += source.component[component];
+    }
+    KOKKOS_INLINE_FUNCTION
+    void init(value_type& value) const {
+        for (int component=0; component<9; ++component)
+            value.component[component] = 0.0;
+    }
+};
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+// Raw accelerator mirror of the functor above, shaped like the upstream
+// k_outputs stress tail: 128-thread blocks, one 32-lane warp per receiver
+// row and four warps per block. Each lane walks the row's compact edges
+// with the same [x,y,z,r] geometry and [fx,fy,fz] force widening as the
+// functor, accumulates the six symmetric virial sums in double,
+// warp-reduces them, stages the per-warp partials in static shared
+// storage, and the first nine threads atomically fold the block sums into
+// the force-major stress_tensor[9] slots with -1/volume applied once per
+// contribution. The caller must zero stress_tensor before the launch.
+constexpr int foundation_stress_block_warps =
+    foundation_stress_block_threads/32;
+
+__device__ __forceinline__ double foundation_stress_warp_sum(double value) {
+#if defined(KOKKOS_ENABLE_HIP)
+    // HIP's wavefront is 64 lanes on many targets, so the 32-lane warp fold
+    // names its width explicitly with the full mask, exactly as the forces
+    // finalizer does.
+    constexpr unsigned long long mask = 0xffffffffffffffffull;
+    for (int offset=16; offset>0; offset>>=1)
+        value += __shfl_xor_sync(mask, value, offset, 32);
+#else
+    for (int offset=16; offset>0; offset>>=1)
+        value += __shfl_xor_sync(~0u, value, offset);
+#endif
+    return value;
+}
+
+template <typename Precision>
+__global__ void foundation_pipeline_stress_kernel(
+    const int* receiver_offsets,
+    const Precision* geometry,
+    const Precision* forces,
+    double* stress,
+    const int num_rows,
+    const double scale)
+{
+    __shared__ double partials[6][foundation_stress_block_warps];
+    const int row = (blockIdx.x*blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    double virial[6] = {};
+    if (row < num_rows) {
+        for (int edge=receiver_offsets[row]+lane;
+             edge<receiver_offsets[row+1]; edge+=32) {
+            const double x = static_cast<double>(geometry[4*edge])
+                *static_cast<double>(geometry[4*edge+3]);
+            const double y = static_cast<double>(geometry[4*edge+1])
+                *static_cast<double>(geometry[4*edge+3]);
+            const double z = static_cast<double>(geometry[4*edge+2])
+                *static_cast<double>(geometry[4*edge+3]);
+            const double fx = static_cast<double>(forces[3*edge]);
+            const double fy = static_cast<double>(forces[3*edge+1]);
+            const double fz = static_cast<double>(forces[3*edge+2]);
+            virial[0] += x*fx;
+            virial[1] += y*fy;
+            virial[2] += z*fz;
+            virial[3] += 0.5*(x*fy + y*fx);
+            virial[4] += 0.5*(x*fz + z*fx);
+            virial[5] += 0.5*(y*fz + z*fy);
+        }
+    }
+    for (int component=0; component<6; ++component) {
+        const double sum = foundation_stress_warp_sum(virial[component]);
+        if (lane == 0)
+            partials[component][warp] = sum;
+    }
+    __syncthreads();
+    // stress_tensor is force-major: slot force*3+vector over native [x,y,z]
+    // coordinates. The nine slots receive the six symmetric sums as
+    // {xx,xy,xz,xy,yy,yz,xz,yz,zz}.
+    if (threadIdx.x < 9) {
+        static constexpr int source[9] = {0, 3, 4, 3, 1, 5, 4, 5, 2};
+        double sum = 0.0;
+        for (int warp_partial=0;
+             warp_partial<foundation_stress_block_warps; ++warp_partial)
+            sum += partials[source[threadIdx.x]][warp_partial];
+        atomicAdd(stress + threadIdx.x, scale*sum);
+    }
+}
+
+// The deterministic stress fold, two stream-ordered launches replacing the
+// tail atomicAdd above when the finalize transition's deterministic
+// selection is on. The first launch computes each block's nine folded slot
+// sums — the same per-warp virial accumulation and fixed-order warp fold
+// as the kernel above — and writes them to its block's row of the
+// partials buffer, one writer per partial, no atomics. The second launch
+// adds the blocks' scale-applied contributions in block order and writes
+// each stress slot exactly once.
+template <typename Precision>
+__global__ void foundation_pipeline_stress_partial_kernel(
+    const int* receiver_offsets,
+    const Precision* geometry,
+    const Precision* forces,
+    double* block_partials,
+    const int num_rows)
+{
+    __shared__ double partials[6][foundation_stress_block_warps];
+    const int row = (blockIdx.x*blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    double virial[6] = {};
+    if (row < num_rows) {
+        for (int edge=receiver_offsets[row]+lane;
+             edge<receiver_offsets[row+1]; edge+=32) {
+            const double x = static_cast<double>(geometry[4*edge])
+                *static_cast<double>(geometry[4*edge+3]);
+            const double y = static_cast<double>(geometry[4*edge+1])
+                *static_cast<double>(geometry[4*edge+3]);
+            const double z = static_cast<double>(geometry[4*edge+2])
+                *static_cast<double>(geometry[4*edge+3]);
+            const double fx = static_cast<double>(forces[3*edge]);
+            const double fy = static_cast<double>(forces[3*edge+1]);
+            const double fz = static_cast<double>(forces[3*edge+2]);
+            virial[0] += x*fx;
+            virial[1] += y*fy;
+            virial[2] += z*fz;
+            virial[3] += 0.5*(x*fy + y*fx);
+            virial[4] += 0.5*(x*fz + z*fx);
+            virial[5] += 0.5*(y*fz + z*fy);
+        }
+    }
+    for (int component=0; component<6; ++component) {
+        const double sum = foundation_stress_warp_sum(virial[component]);
+        if (lane == 0)
+            partials[component][warp] = sum;
+    }
+    __syncthreads();
+    // The same force-major slot mapping as the kernel above; the block's
+    // folded sums land in this block's row of the partials buffer.
+    if (threadIdx.x < 9) {
+        static constexpr int source[9] = {0, 3, 4, 3, 1, 5, 4, 5, 2};
+        double sum = 0.0;
+        for (int warp_partial=0;
+             warp_partial<foundation_stress_block_warps; ++warp_partial)
+            sum += partials[source[threadIdx.x]][warp_partial];
+        block_partials[blockIdx.x*9+threadIdx.x] = sum;
+    }
+}
+
+__global__ void foundation_pipeline_stress_ordered_kernel(
+    const double* block_partials,
+    double* stress,
+    const unsigned blocks,
+    const double scale)
+{
+    if (threadIdx.x < 9) {
+        double sum = 0.0;
+        for (unsigned block=0; block<blocks; ++block)
+            sum += scale*block_partials[block*9+threadIdx.x];
+        stress[threadIdx.x] = sum;
+    }
+}
+
+// Per-segment virial reduction over the species-row-sorted compact stream:
+// one 32-lane warp per receiver row accumulates the six symmetric double
+// virial components, reduces across the warp, looks up the owning segment
+// from atom_offsets via row_to_node, and atomically folds the nine force-major
+// stress slots into stress[9 * segment + slot].
+template <typename Precision>
+__global__ void foundation_pipeline_segmented_stress_kernel(
+    const int* row_to_node,
+    const int* receiver_offsets,
+    const Precision* geometry,
+    const Precision* forces,
+    const std::int64_t* atom_offsets,
+    const double* volumes,
+    double* stress,
+    const int num_rows,
+    const std::size_t graph_count)
+{
+    __shared__ double partials[foundation_stress_block_warps][6];
+    const int row = (blockIdx.x*blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    double virial[6] = {};
+    std::size_t segment = 0;
+    if (row < num_rows) {
+        const std::int64_t node = static_cast<std::int64_t>(row_to_node[row]);
+        std::size_t lower = 0;
+        std::size_t upper = graph_count;
+        while (lower+1 < upper) {
+            const std::size_t middle = (lower+upper)/2;
+            if (node < atom_offsets[middle])
+                upper = middle;
+            else
+                lower = middle;
+        }
+        segment = lower;
+        for (int edge=receiver_offsets[row]+lane;
+             edge<receiver_offsets[row+1]; edge+=32) {
+            const double x = static_cast<double>(geometry[4*edge])
+                *static_cast<double>(geometry[4*edge+3]);
+            const double y = static_cast<double>(geometry[4*edge+1])
+                *static_cast<double>(geometry[4*edge+3]);
+            const double z = static_cast<double>(geometry[4*edge+2])
+                *static_cast<double>(geometry[4*edge+3]);
+            const double fx = static_cast<double>(forces[3*edge]);
+            const double fy = static_cast<double>(forces[3*edge+1]);
+            const double fz = static_cast<double>(forces[3*edge+2]);
+            virial[0] += x*fx;
+            virial[1] += y*fy;
+            virial[2] += z*fz;
+            virial[3] += 0.5*(x*fy + y*fx);
+            virial[4] += 0.5*(x*fz + z*fx);
+            virial[5] += 0.5*(y*fz + z*fy);
+        }
+    }
+    for (int component=0; component<6; ++component) {
+        const double sum = foundation_stress_warp_sum(virial[component]);
+        if (lane == 0)
+            partials[warp][component] = sum;
+    }
+    __syncwarp();
+    if (row < num_rows && lane < 9) {
+        static constexpr int source[9] = {0, 3, 4, 3, 1, 5, 4, 5, 2};
+        const double scale = -1.0/volumes[segment];
+        atomicAdd(
+            stress + 9*segment + lane,
+            scale*partials[warp][source[lane]]);
+    }
+}
+#endif
+
+} // namespace
 
 template <typename Precision>
 void MACEKokkos<Precision>::reduce_stress(
@@ -183,6 +640,7 @@ void MACEKokkos<Precision>::reduce_stress(
             },
             Kokkos::subview(reduced_stress, component));
     }
+    compose_model_stress(volume);
 }
 
 template <typename Precision>
@@ -195,8 +653,13 @@ void MACEKokkos<Precision>::reduce_prepared_stress(
         || graph_generation != factorized_prepared_graph_generation)
         throw std::invalid_argument(
             "Stress reduction requires the current completed Execution R1 graph.");
+    if (direct_foundation_pipeline_enabled) {
+        reduce_foundation_pipeline_stress(volume, graph_generation);
+        compose_model_stress(volume);
+        return;
+    }
     if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active) {
-        if (!single_layer_tiled_outputs_ready
+        if (!single_layer_tiled_outputs_ready || !tiled_virial_accumulated
             || (dual_layer_tiled_plan_active
                 ? dual_layer_workspace_virial.extent(0)
                 : single_layer_workspace_virial.extent(0)) != 9)
@@ -217,6 +680,7 @@ void MACEKokkos<Precision>::reduce_prepared_stress(
             KOKKOS_LAMBDA (const int component) {
                 stress(component) = virial(component)/volume;
             });
+        compose_model_stress(volume);
         return;
     }
     const std::size_t num_edges = execution_prepared_neigh_indices.extent(0);
@@ -261,6 +725,7 @@ void MACEKokkos<Precision>::reduce_prepared_stress(
                         for (int component=0; component<9; ++component)
                             reduced_stress(component) = value[component];
                     });
+                compose_model_stress(volume);
                 return;
             }
         }
@@ -281,6 +746,7 @@ void MACEKokkos<Precision>::reduce_prepared_stress(
                 },
                 Kokkos::subview(reduced_stress, component));
         }
+        compose_model_stress(volume);
         return;
     }
     reduce_stress(
@@ -291,23 +757,634 @@ void MACEKokkos<Precision>::reduce_prepared_stress(
 }
 
 template <typename Precision>
-void MACEKokkos<Precision>::reduce_prepared_all_interactions_stress(
-    const double volume,
+void MACEKokkos<Precision>::prepare_factorized_batch(
+    const std::uint64_t graph_generation,
+    const std::span<const std::int64_t> edge_offsets)
+{
+    if (graph_generation == 0
+        || graph_generation != factorized_prepared_graph_generation)
+        throw std::invalid_argument(
+            "Batched stress requires the current prepared Execution R1 graph.");
+    const std::size_t num_edges = execution_prepared_neigh_indices.extent(0);
+    if (edge_offsets.size() < 2 || edge_offsets.front() != 0
+        || edge_offsets.back() != static_cast<std::int64_t>(num_edges))
+        throw std::invalid_argument(
+            "Batched stress edge offsets do not cover the prepared graph.");
+    for (std::size_t graph=0; graph+1<edge_offsets.size(); ++graph)
+        if (edge_offsets[graph] < 0
+            || edge_offsets[graph] > edge_offsets[graph+1])
+            throw std::invalid_argument(
+                "Batched stress edge offsets must be monotonic.");
+
+    if (graph_generation == factorized_prepared_batch_graph_generation
+        && edge_offsets.size()
+            == execution_prepared_batch_edge_offsets_host.size()
+        && std::equal(
+            edge_offsets.begin(), edge_offsets.end(),
+            execution_prepared_batch_edge_offsets_host.begin()))
+        return;
+    execution_prepared_batch_edge_offsets_host.assign(
+        edge_offsets.begin(), edge_offsets.end());
+    const auto host = Kokkos::View<
+        const std::int64_t*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+            edge_offsets.data(), edge_offsets.size());
+    execution_prepared_batch_edge_offsets = Kokkos::View<std::int64_t*>(
+        Kokkos::view_alloc(
+            "MACE prepared batch edge offsets", Kokkos::WithoutInitializing),
+        edge_offsets.size());
+    Kokkos::deep_copy(
+        factorized_execution_space,
+        execution_prepared_batch_edge_offsets,
+        host);
+    factorized_prepared_batch_graph_generation = graph_generation;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::reduce_prepared_batched_stress(
+    const std::span<const double> volumes,
     const std::uint64_t graph_generation)
 {
-    if (streamed_edges != MACEStreamedEdgesMode::generic
-        || graph_generation == 0
-        || graph_generation != all_interactions_prepared_graph_generation
-        || graph_generation != all_interactions_completed_graph_generation)
+    if (graph_generation == 0
+        || graph_generation != factorized_prepared_graph_generation
+        || graph_generation != factorized_prepared_batch_graph_generation
+        || graph_generation != factorized_completed_evaluation_graph_generation)
         throw std::invalid_argument(
-            "Stress reduction requires the current completed streamed all graph.");
-    const std::size_t num_edges =
-        static_cast<std::size_t>(all_interactions_active_edge_count);
-    reduce_stress(
-        volume,
-        Kokkos::subview(
-            all_interactions_active_xyz,
-            Kokkos::make_pair(std::size_t(0), 3*num_edges)));
+            "Batched stress requires the current completed batch graph.");
+    if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
+        throw std::logic_error(
+            "Batched stress is unavailable for a fixed-workspace tiled plan.");
+    const std::size_t graph_count =
+        execution_prepared_batch_edge_offsets.extent(0)-1;
+    if (volumes.size() != graph_count
+        || !std::all_of(volumes.begin(), volumes.end(), [](const double volume) {
+            return std::isfinite(volume) && volume > 0.0;
+        }))
+        throw std::invalid_argument(
+            "Batched stress volumes are inconsistent.");
+
+    const std::size_t num_edges = execution_prepared_neigh_indices.extent(0);
+    if (node_forces.extent(0) < 3*num_edges)
+        throw std::invalid_argument(
+            "Batched stress reduction exceeds the evaluated edge extent.");
+    const bool compact =
+        edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;
+    if (compact
+        && (execution_prepared_unit_direction.extent(0) < 3*num_edges
+            || execution_prepared_r.extent(0) < num_edges))
+        throw std::invalid_argument(
+            "Compact batched stress geometry is inconsistent.");
+    if (!compact && execution_prepared_xyz.extent(0) < 3*num_edges)
+        throw std::invalid_argument(
+            "Batched stress geometry is inconsistent.");
+
+    if (execution_prepared_batch_volumes.extent(0) != graph_count)
+        execution_prepared_batch_volumes = Kokkos::View<double*>(
+            Kokkos::view_alloc(
+                "MACE prepared batch volumes", Kokkos::WithoutInitializing),
+            graph_count);
+    const auto volumes_host = Kokkos::View<
+        const double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+            volumes.data(), volumes.size());
+    Kokkos::deep_copy(
+        factorized_execution_space,
+        execution_prepared_batch_volumes,
+        volumes_host);
+    if (stress_tensor.extent(0) != 9*graph_count)
+        Kokkos::realloc(stress_tensor, 9*graph_count);
+
+    const auto reduced_stress = stress_tensor;
+    const auto directed_forces = node_forces;
+    const auto xyz = execution_prepared_xyz;
+    const auto unit_direction = execution_prepared_unit_direction;
+    const auto radius = execution_prepared_r;
+    const auto offsets = execution_prepared_batch_edge_offsets;
+    const auto device_volumes = execution_prepared_batch_volumes;
+    using team_policy = Kokkos::TeamPolicy<
+        decltype(factorized_execution_space)>;
+    Kokkos::parallel_for(
+        "MACEKokkos::reduce_batched_stress",
+        team_policy(
+            factorized_execution_space, 9*graph_count, Kokkos::AUTO),
+        KOKKOS_LAMBDA (const typename team_policy::member_type& team) {
+            const std::size_t owner = team.league_rank();
+            const std::size_t graph = owner/9;
+            const int component = owner%9;
+            const int force_component = component/3;
+            const int vector_component = component%3;
+            const std::int64_t edge_begin = offsets(graph);
+            const std::int64_t edge_end = offsets(graph+1);
+            double value = 0.0;
+            Kokkos::parallel_reduce(
+                Kokkos::TeamThreadRange(team, edge_begin, edge_end),
+                [&] (const std::int64_t edge, double& update) {
+                    const std::size_t index = static_cast<std::size_t>(edge);
+                    const double vector = compact
+                        ? radius(index)*static_cast<double>(
+                            unit_direction(3*index+vector_component))
+                        : xyz(3*index+vector_component);
+                    update += directed_forces(3*index+force_component)*vector;
+                },
+                value);
+            Kokkos::single(Kokkos::PerTeam(team), [&] () {
+                reduced_stress(owner) = -value/device_volumes(graph);
+            });
+        });
+    compose_model_segmented_stress(volumes);
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::reduce_foundation_pipeline_stress(
+    const double volume, const std::uint64_t graph_generation)
+{
+    if (!std::isfinite(volume) || !(volume > 0.0))
+        throw std::invalid_argument("Stress reduction inputs are inconsistent.");
+    if (graph_generation == 0
+        || graph_generation != factorized_completed_evaluation_graph_generation
+        || graph_generation != factorized_prepared_graph_generation)
+        throw std::invalid_argument(
+            "Stress reduction requires the current completed Execution R1 graph.");
+    validate_foundation_pipeline_active_stream(graph_generation, true);
+    const int num_rows =
+        static_cast<int>(execution_prepared_node_types.extent(0));
+    if (stress_tensor.extent(0) != 9)
+        Kokkos::realloc(stress_tensor, 9);
+    const auto reduced_stress = stress_tensor;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+#if defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (std::is_same_v<
+            decltype(factorized_execution_space), Kokkos::Cuda>) {
+#elif defined(KOKKOS_ENABLE_HIP)
+    if constexpr (std::is_same_v<
+            decltype(factorized_execution_space), Kokkos::HIP>) {
+#endif
+        // The raw kernel accumulates into stress_tensor with device
+        // atomics, so zero it on the execution stream the launch below
+        // joins; the ordered fold below writes each slot once, so the
+        // zero is the default kernel's requirement. The Kokkos
+        // functor/reduction below remains the host fallback.
+        Kokkos::deep_copy(factorized_execution_space, reduced_stress, 0.0);
+        if (num_rows > 0) {
+            const std::size_t stress_threads =
+                32*static_cast<std::size_t>(num_rows);
+            const unsigned blocks = static_cast<unsigned>(
+                (stress_threads + foundation_stress_block_threads - 1)
+                    /foundation_stress_block_threads);
+            // The same selection that takes the ordered finalize
+            // (execute_foundation_pipeline_impl reads the same accessor
+            // at the finalize transition): a reverse stage module naming
+            // the deterministic variant folds the stress blocks in a
+            // fixed order instead of today's unordered atomicAdd tail.
+            // The evaluator's accessor names the two reverse-radial slots
+            // and the spelling once.
+            const bool ordered_fold =
+                foundation_pipeline_deterministic_variant_loaded();
+            const auto launch_ordered = [&] (auto stream) {
+                const std::size_t partials_needed =
+                    9*static_cast<std::size_t>(blocks);
+                if (foundation_pipeline_stress_block_partials.extent(0)
+                        < partials_needed)
+                    Kokkos::realloc(
+                        foundation_pipeline_stress_block_partials,
+                        partials_needed);
+                foundation_pipeline_stress_partial_kernel<Precision><<<
+                    blocks, foundation_stress_block_threads, 0, stream>>>(
+                    foundation_pipeline_receiver_offsets.data(),
+                    foundation_pipeline_geometry.data(),
+                    foundation_pipeline_directed_forces.data(),
+                    foundation_pipeline_stress_block_partials.data(),
+                    num_rows);
+                foundation_pipeline_stress_ordered_kernel<<<
+                    1, 32, 0, stream>>>(
+                    foundation_pipeline_stress_block_partials.data(),
+                    reduced_stress.data(),
+                    blocks,
+                    -1.0/volume);
+            };
+            const auto launch_plain = [&] (auto stream) {
+                foundation_pipeline_stress_kernel<Precision><<<
+                    blocks, foundation_stress_block_threads, 0, stream>>>(
+                    foundation_pipeline_receiver_offsets.data(),
+                    foundation_pipeline_geometry.data(),
+                    foundation_pipeline_directed_forces.data(),
+                    reduced_stress.data(),
+                    num_rows,
+                    -1.0/volume);
+            };
+#if defined(KOKKOS_ENABLE_CUDA)
+            if constexpr (std::is_same_v<
+                    decltype(factorized_execution_space), Kokkos::Cuda>) {
+                if (ordered_fold)
+                    launch_ordered(factorized_execution_space.cuda_stream());
+                else
+                    launch_plain(factorized_execution_space.cuda_stream());
+                const cudaError_t launch_status = cudaGetLastError();
+                if (launch_status != cudaSuccess)
+                    throw std::runtime_error(
+                        "MACEKokkos::reduce_foundation_pipeline_stress CUDA "
+                        "launch failed: "
+                        +std::string(cudaGetErrorString(launch_status)));
+            }
+#endif
+#if defined(KOKKOS_ENABLE_HIP)
+            if constexpr (std::is_same_v<
+                    decltype(factorized_execution_space), Kokkos::HIP>) {
+                if (ordered_fold)
+                    launch_ordered(factorized_execution_space.hip_stream());
+                else
+                    launch_plain(factorized_execution_space.hip_stream());
+                const hipError_t launch_status = hipGetLastError();
+                if (launch_status != hipSuccess)
+                    throw std::runtime_error(
+                        "MACEKokkos::reduce_foundation_pipeline_stress HIP "
+                        "launch failed: "
+                        +std::string(hipGetErrorString(launch_status)));
+            }
+#endif
+        }
+        return;
+    }
+#endif
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+    if (foundation_pipeline_deterministic_variant_loaded()) {
+        const double scale = -1.0/volume;
+        const auto receiver_offsets = foundation_pipeline_receiver_offsets;
+        const auto geometry = foundation_pipeline_geometry;
+        const auto compact_forces = foundation_pipeline_directed_forces;
+        std::vector<double> row_partials(
+            9*static_cast<std::size_t>(num_rows), 0.0);
+        Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>
+            partials_view(row_partials.data(), row_partials.size());
+        Kokkos::parallel_for(
+            "MACEKokkos::reduce_foundation_pipeline_stress_ordered",
+            Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+                factorized_execution_space, 0, num_rows),
+            KOKKOS_LAMBDA (const int row) {
+                double local[9] = {};
+                const int begin = receiver_offsets(row);
+                const int end = receiver_offsets(row+1);
+                for (int edge=begin; edge<end; ++edge) {
+                    const double displacement[3] = {
+                        static_cast<double>(geometry(4*edge))
+                            *static_cast<double>(geometry(4*edge+3)),
+                        static_cast<double>(geometry(4*edge+1))
+                            *static_cast<double>(geometry(4*edge+3)),
+                        static_cast<double>(geometry(4*edge+2))
+                            *static_cast<double>(geometry(4*edge+3))};
+                    const double force[3] = {
+                        static_cast<double>(compact_forces(3*edge)),
+                        static_cast<double>(compact_forces(3*edge+1)),
+                        static_cast<double>(compact_forces(3*edge+2))};
+                    for (int fc=0; fc<3; ++fc)
+                        for (int vc=0; vc<3; ++vc)
+                            local[fc*3+vc] +=
+                                scale*force[fc]*displacement[vc];
+                }
+                for (int component=0; component<9; ++component)
+                    partials_view(
+                        9*static_cast<std::size_t>(row)+component)
+                        = local[component];
+            });
+        factorized_execution_space.fence(
+            "Foundation pipeline ordered host stress partials");
+        for (int component=0; component<9; ++component) {
+            double total = 0.0;
+            for (int row=0; row<num_rows; ++row)
+                total += row_partials[
+                    9*static_cast<std::size_t>(row)+component];
+            reduced_stress(component) = total;
+        }
+        return;
+    }
+#endif
+    using stress_functor = FoundationPipelineStressFunctor<
+        decltype(factorized_execution_space), Precision>;
+    using stress_value = typename stress_functor::value_type;
+    Kokkos::View<stress_value, Kokkos::MemoryUnmanaged> stress_values(
+        reinterpret_cast<stress_value*>(reduced_stress.data()));
+    Kokkos::parallel_reduce(
+        "MACEKokkos::reduce_foundation_pipeline_stress",
+        Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+            factorized_execution_space, 0, num_rows),
+        stress_functor{
+            foundation_pipeline_receiver_offsets,
+            foundation_pipeline_geometry,
+            foundation_pipeline_directed_forces,
+            -1.0/volume},
+        stress_values);
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::reduce_foundation_pipeline_segmented_stress(
+    const std::span<const std::int64_t> atom_offsets,
+    const std::span<const double> volumes,
+    const std::uint64_t graph_generation)
+{
+    if (graph_generation == 0
+        || graph_generation != factorized_completed_evaluation_graph_generation
+        || graph_generation != factorized_prepared_graph_generation)
+        throw std::invalid_argument(
+            "Segmented stress reduction requires the current completed "
+            "Execution R1 graph.");
+    validate_foundation_pipeline_active_stream(graph_generation, true);
+    const int num_rows =
+        static_cast<int>(execution_prepared_node_types.extent(0));
+    if (atom_offsets.size() < 2
+        || atom_offsets.front() != 0
+        || atom_offsets.back() != static_cast<std::int64_t>(num_rows))
+        throw std::invalid_argument(
+            "Segmented stress atom offsets do not cover the prepared graph.");
+    const std::size_t graph_count = atom_offsets.size()-1;
+    for (std::size_t graph=0; graph<graph_count; ++graph)
+        if (atom_offsets[graph] < 0
+            || atom_offsets[graph] > atom_offsets[graph+1])
+            throw std::invalid_argument(
+                "Segmented stress atom offsets must be monotonic.");
+    if (volumes.size() != graph_count
+        || !std::all_of(volumes.begin(), volumes.end(), [](const double volume) {
+            return std::isfinite(volume) && volume > 0.0;
+        }))
+        throw std::invalid_argument(
+            "Segmented stress volumes are inconsistent.");
+
+    if (foundation_pipeline_batch_atom_offsets_generation != graph_generation
+        || foundation_pipeline_batch_atom_offsets_host.size()
+            != atom_offsets.size()
+        || !std::equal(
+            atom_offsets.begin(), atom_offsets.end(),
+            foundation_pipeline_batch_atom_offsets_host.begin())) {
+        foundation_pipeline_batch_atom_offsets_host.assign(
+            atom_offsets.begin(), atom_offsets.end());
+        if (foundation_pipeline_batch_atom_offsets.extent(0)
+            != atom_offsets.size())
+            foundation_pipeline_batch_atom_offsets =
+                Kokkos::View<std::int64_t*>(
+                    Kokkos::view_alloc(
+                        "Foundation segmented stress atom offsets",
+                        Kokkos::WithoutInitializing),
+                    atom_offsets.size());
+        const auto offsets_host = Kokkos::View<
+            const std::int64_t*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+                atom_offsets.data(), atom_offsets.size());
+        Kokkos::deep_copy(
+            factorized_execution_space,
+            foundation_pipeline_batch_atom_offsets,
+            offsets_host);
+        foundation_pipeline_batch_atom_offsets_generation = graph_generation;
+    }
+    if (execution_prepared_batch_volumes.extent(0) != graph_count)
+        execution_prepared_batch_volumes = Kokkos::View<double*>(
+            Kokkos::view_alloc(
+                "MACE prepared batch volumes", Kokkos::WithoutInitializing),
+            graph_count);
+    const auto volumes_host = Kokkos::View<
+        const double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+            volumes.data(), volumes.size());
+    Kokkos::deep_copy(
+        factorized_execution_space,
+        execution_prepared_batch_volumes,
+        volumes_host);
+    reduce_foundation_pipeline_segmented_stress_device(
+        foundation_pipeline_batch_atom_offsets,
+        execution_prepared_batch_volumes, graph_generation);
+    compose_model_segmented_stress(volumes);
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::reduce_foundation_pipeline_segmented_field_adj(
+    const std::span<const std::int64_t> atom_offsets,
+    const std::uint64_t graph_generation)
+{
+    if (!has_field_coupling)
+        throw std::invalid_argument(
+            "Segmented field adjoint reduction requires a MACEField model.");
+    if (graph_generation == 0
+        || graph_generation != factorized_completed_evaluation_graph_generation
+        || graph_generation != factorized_prepared_graph_generation)
+        throw std::invalid_argument(
+            "Segmented field adjoint requires the current completed graph.");
+    const int num_rows =
+        static_cast<int>(execution_prepared_node_types.extent(0));
+    if (atom_offsets.size() < 2 || atom_offsets.front() != 0
+        || atom_offsets.back() != static_cast<std::int64_t>(num_rows))
+        throw std::invalid_argument(
+            "Segmented field adjoint atom offsets do not cover the graph.");
+    const std::size_t graph_count = atom_offsets.size()-1;
+    for (std::size_t graph=0; graph<graph_count; ++graph)
+        if (atom_offsets[graph] < 0
+            || atom_offsets[graph] > atom_offsets[graph+1])
+            throw std::invalid_argument(
+                "Segmented field adjoint atom offsets must be monotonic.");
+    if (foundation_pipeline_field_row_adj.extent(0)
+        < 3*static_cast<std::size_t>(num_rows))
+        throw std::logic_error(
+            "Per-row field adjoints are unavailable for segmented reduction.");
+
+    if (foundation_pipeline_batch_atom_offsets_generation != graph_generation
+        || foundation_pipeline_batch_atom_offsets_host.size()
+            != atom_offsets.size()
+        || !std::equal(
+            atom_offsets.begin(), atom_offsets.end(),
+            foundation_pipeline_batch_atom_offsets_host.begin())) {
+        foundation_pipeline_batch_atom_offsets_host.assign(
+            atom_offsets.begin(), atom_offsets.end());
+        if (foundation_pipeline_batch_atom_offsets.extent(0)
+            != atom_offsets.size())
+            foundation_pipeline_batch_atom_offsets =
+                Kokkos::View<std::int64_t*>(
+                    Kokkos::view_alloc(
+                        "Foundation segmented atom offsets",
+                        Kokkos::WithoutInitializing),
+                    atom_offsets.size());
+        const auto offsets_host = Kokkos::View<
+            const std::int64_t*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+                atom_offsets.data(), atom_offsets.size());
+        Kokkos::deep_copy(
+            factorized_execution_space,
+            foundation_pipeline_batch_atom_offsets,
+            offsets_host);
+        foundation_pipeline_batch_atom_offsets_generation = graph_generation;
+    }
+    if (foundation_pipeline_segmented_field_adj.extent(0) < 3*graph_count)
+        Kokkos::realloc(
+            Kokkos::WithoutInitializing,
+            foundation_pipeline_segmented_field_adj, 3*graph_count);
+    auto seg_adj = Kokkos::subview(
+        foundation_pipeline_segmented_field_adj,
+        Kokkos::make_pair(std::size_t(0), 3*graph_count));
+    Kokkos::deep_copy(factorized_execution_space, seg_adj, 0.0);
+
+    const auto row_to_node = foundation_pipeline_row_to_node;
+    const auto row_adj = foundation_pipeline_field_row_adj;
+    const auto device_offsets = foundation_pipeline_batch_atom_offsets;
+    Kokkos::parallel_for(
+        "MACEKokkos::reduce_foundation_pipeline_segmented_field_adj",
+        Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+            factorized_execution_space, 0, num_rows),
+        KOKKOS_LAMBDA (const int row) {
+            const std::int64_t node = static_cast<std::int64_t>(row_to_node(row));
+            std::size_t lower = 0;
+            std::size_t upper = graph_count;
+            while (lower+1 < upper) {
+                const std::size_t middle = (lower+upper)/2;
+                if (node < device_offsets(middle))
+                    upper = middle;
+                else
+                    lower = middle;
+            }
+            for (int component=0; component<3; ++component)
+                Kokkos::atomic_add(
+                    &seg_adj(3*lower+component),
+                    row_adj(3*row+component));
+        });
+}
+
+// Offsets and positive volumes are validated by the owning session.
+template <typename Precision>
+void MACEKokkos<Precision>::reduce_foundation_pipeline_segmented_stress_device(
+    Kokkos::View<const std::int64_t*> device_atom_offsets,
+    Kokkos::View<const double*> device_volumes,
+    const std::uint64_t graph_generation)
+{
+    validate_foundation_pipeline_active_stream(graph_generation, true);
+    const int num_rows = static_cast<int>(execution_prepared_node_types.extent(0));
+    const std::size_t graph_count = device_volumes.extent(0);
+    if (graph_count == 0 || device_atom_offsets.extent(0) != graph_count+1)
+        throw std::invalid_argument("Inconsistent device segment extents.");
+    if (stress_tensor.extent(0) != 9*graph_count)
+        Kokkos::realloc(stress_tensor, 9*graph_count);
+    Kokkos::deep_copy(factorized_execution_space, stress_tensor, 0.0);
+    if (num_rows == 0)
+        return;
+#if defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (std::is_same_v<
+            decltype(factorized_execution_space), Kokkos::Cuda>) {
+        const std::size_t stress_threads =
+            32*static_cast<std::size_t>(num_rows);
+        const unsigned blocks = static_cast<unsigned>(
+            (stress_threads + foundation_stress_block_threads - 1)
+                /foundation_stress_block_threads);
+        foundation_pipeline_segmented_stress_kernel<Precision><<<
+            blocks, foundation_stress_block_threads, 0,
+            factorized_execution_space.cuda_stream()>>>(
+            foundation_pipeline_row_to_node.data(),
+            foundation_pipeline_receiver_offsets.data(),
+            foundation_pipeline_geometry.data(),
+            foundation_pipeline_directed_forces.data(),
+            device_atom_offsets.data(),
+            device_volumes.data(),
+            stress_tensor.data(),
+            num_rows,
+            graph_count);
+        const cudaError_t launch_status = cudaGetLastError();
+        if (launch_status != cudaSuccess)
+            throw std::runtime_error(
+                "MACEKokkos::reduce_foundation_pipeline_segmented_stress CUDA "
+                "launch failed: "
+                +std::string(cudaGetErrorString(launch_status)));
+        return;
+    }
+#endif
+    const auto row_to_node = foundation_pipeline_row_to_node;
+    const auto receiver_offsets = foundation_pipeline_receiver_offsets;
+    const auto geometry = foundation_pipeline_geometry;
+    const auto compact_forces = foundation_pipeline_directed_forces;
+    const auto reduced_stress = stress_tensor;
+    Kokkos::parallel_for(
+        "MACEKokkos::reduce_foundation_pipeline_segmented_stress",
+        Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+            factorized_execution_space, 0, num_rows),
+        KOKKOS_LAMBDA (const int row) {
+            const std::int64_t node = static_cast<std::int64_t>(row_to_node(row));
+            std::size_t lower = 0;
+            std::size_t upper = graph_count;
+            while (lower+1 < upper) {
+                const std::size_t middle = (lower+upper)/2;
+                if (node < device_atom_offsets(middle))
+                    upper = middle;
+                else
+                    lower = middle;
+            }
+            const double scale = -1.0/device_volumes(lower);
+            double local_stress[9] = {
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            const int begin = receiver_offsets(row);
+            const int end = receiver_offsets(row+1);
+            for (int edge=begin; edge<end; ++edge) {
+                const double radius = static_cast<double>(geometry(4*edge+3));
+                const double displacement[3] = {
+                    static_cast<double>(geometry(4*edge))*radius,
+                    static_cast<double>(geometry(4*edge+1))*radius,
+                    static_cast<double>(geometry(4*edge+2))*radius};
+                const double force[3] = {
+                    static_cast<double>(compact_forces(3*edge)),
+                    static_cast<double>(compact_forces(3*edge+1)),
+                    static_cast<double>(compact_forces(3*edge+2))};
+                for (int force_component=0; force_component<3; ++force_component)
+                    for (int vector_component=0; vector_component<3;
+                         ++vector_component)
+                        local_stress[force_component*3+vector_component] +=
+                            scale*force[force_component]
+                                *displacement[vector_component];
+            }
+            for (int component=0; component<9; ++component)
+                Kokkos::atomic_add(
+                    &reduced_stress(9*lower+component),
+                    local_stress[component]);
+        });
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::reduce_foundation_pipeline_stress_window(
+    const double volume, const std::uint64_t graph_generation,
+    const int row_begin, const int row_count, const int edge_base,
+    const bool zero)
+{
+    if (!std::isfinite(volume) || !(volume > 0.0))
+        throw std::invalid_argument("Stress reduction inputs are inconsistent.");
+    if (graph_generation == 0
+        || graph_generation != factorized_prepared_graph_generation)
+        throw std::invalid_argument(
+            "Stress reduction requires the current prepared Execution R1 "
+            "graph.");
+    validate_foundation_pipeline_active_stream(graph_generation, false);
+    if (stress_tensor.extent(0) != 9)
+        Kokkos::realloc(stress_tensor, 9);
+    if (zero)
+        Kokkos::deep_copy(factorized_execution_space, stress_tensor, 0.0);
+    const auto reduced_stress = stress_tensor;
+    using stress_functor = FoundationPipelineStressFunctor<
+        decltype(factorized_execution_space), Precision>;
+    using stress_value = typename stress_functor::value_type;
+    // The tile's nine unsymmetrized components fold here, then join the
+    // once-zeroed tensor: each tile's partial is one value, so the add is one
+    // atomic per component per tile. The result is a rank-0 View: a scalar
+    // reduction with a View result type requires one on every Kokkos this
+    // repository builds against (LAMMPS's bundled Kokkos static-asserts a
+    // rank-1 result away).
+    Kokkos::View<stress_value> partial(
+        "foundation tile stress partial");
+    Kokkos::parallel_reduce(
+        "MACEKokkos::reduce_foundation_pipeline_stress_window",
+        Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+            factorized_execution_space, 0, row_count),
+        stress_functor{
+            foundation_pipeline_receiver_offsets,
+            foundation_pipeline_geometry,
+            foundation_pipeline_directed_forces,
+            -1.0/volume,
+            row_begin,
+            edge_base},
+        partial);
+    Kokkos::parallel_for(
+        "MACEKokkos::add_foundation_pipeline_tile_stress",
+        Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+            factorized_execution_space, 0, 1),
+        KOKKOS_LAMBDA (const int) {
+            for (int component=0; component<9; ++component)
+                Kokkos::atomic_add(
+                    &reduced_stress(component),
+                    partial().component[component]);
+        });
 }
 
 template <typename Precision>
@@ -319,12 +1396,24 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
     Kokkos::View<const int*> neigh_types,
     Kokkos::View<const double*> xyz,
     Kokkos::View<const double*> r,
-    const std::uint64_t execution_graph_generation,
-    const bool streamed_schedule_prepared)
+    const std::uint64_t execution_graph_generation)
 {
+    require_whole_module_graph();
     const auto evaluation_start = std::chrono::steady_clock::now();
+    model_evaluation_graph_generation = execution_graph_generation;
+    begin_model_evaluation(num_nodes);
+    if (alchemical_weights_active() && execution_graph_generation == 0)
+        throw std::invalid_argument(
+            "Alchemical evaluation requires the current prepared direct graph token.");
+    if (direct_foundation_pipeline_enabled && execution_graph_generation == 0)
+        throw std::invalid_argument(
+            "direct_foundation_pipeline requires a nonzero prepared graph token.");
+    const bool pipeline_positions_geometry = direct_foundation_pipeline_enabled
+        && foundation_pipeline_positions_geometry_generation != 0
+        && foundation_pipeline_positions_geometry_generation
+            == factorized_prepared_graph_generation;
     if (execution_graph_generation != 0) {
-        if (!mace_uses_prepared_execution(streamed_edges))
+        if (!uses_prepared_execution(streamed_edges))
             throw std::invalid_argument(
                 "An execution graph token requires streamed_edges='direct'.");
         if (execution_graph_generation != factorized_prepared_graph_generation
@@ -340,7 +1429,7 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
                 dual_layer_tiled_plan_active
                     ? dual_layer_workspace_active_edge_capacity
                     : single_layer_workspace_active_edge_capacity)
-            : r.extent(0) != graph_edges;
+            : (!pipeline_positions_geometry && r.extent(0) != graph_edges);
         if (num_nodes != static_cast<int>(execution_prepared_node_types.extent(0))
             || invalid_radius_extent
             || (!tiled_workspace && !use_compact_edge_geometry()
@@ -353,8 +1442,29 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
         neigh_types = execution_prepared_neigh_types;
         factorized_prepared_evaluation_count += 1;
         factorized_topology_validation_skip_count += 1;
-    } else if (mace_uses_prepared_execution(streamed_edges)) {
+    } else if (uses_prepared_execution(streamed_edges)) {
         factorized_fallback_evaluation_count += 1;
+    }
+    // Tiled plans rebuild edge geometry per tile from a registered source and return
+    // per-atom forces; edge vectors that are neither registered nor the prepared
+    // workspace would be ignored.
+    if ((single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
+        && xyz.extent(0) != 0
+        && xyz.data() != single_layer_explicit_xyz_device.data()
+        && xyz.data() != execution_prepared_xyz.data())
+        throw std::invalid_argument(
+            "A fixed-workspace tiled plan rebuilds edge geometry from positions and "
+            "does not read edge vectors passed to compute_node_energies_forces.");
+    if (direct_foundation_pipeline_enabled) {
+        refuse_single_cursor_on_two_layer_ghost_graph();
+        if (!foundation_pipeline_admitted(
+                num_nodes, static_cast<int>(neigh_indices.extent(0)),
+                node_types, num_neigh, neigh_indices, neigh_types, xyz, r))
+            throw std::runtime_error(
+                alchemical_weights_active()
+                ? "Staged alchemical weights require an admitted stage bundle and "
+                  "a complete prepared graph; the graph is not admitted."
+                : "direct_foundation_pipeline was requested but the complete prepared graph is not admitted.");
     }
 
     validate_graph_cardinality(
@@ -367,12 +1477,15 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
     prepare_mh0_state_policy_views();
     begin_factorized_production_evaluation();
     single_layer_tiled_outputs_ready = false;
+    tiled_virial_accumulated = tiled_virial_requested;
     const std::size_t directed_force_extent = 3*r.extent(0);
     if (execution_graph_generation != 0
-        && mace_uses_prepared_execution(streamed_edges)) {
+        && uses_prepared_execution(streamed_edges)) {
         ensure_execution_result_capacity(
             num_nodes, execution_prepared_num_feature_nodes,
-            static_cast<int>(r.extent(0)));
+            direct_foundation_pipeline_enabled
+                ? static_cast<int>(execution_prepared_neigh_indices.extent(0))
+                : static_cast<int>(r.extent(0)));
     } else {
         if (node_energies_storage.data() != nullptr
             || node_forces_storage.data() != nullptr) {
@@ -387,8 +1500,13 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
         if (node_forces.size() != directed_force_extent)
             Kokkos::realloc(node_forces, directed_force_extent);
     }
-    if (mace_uses_prepared_execution(streamed_edges)) {
-        Kokkos::deep_copy(factorized_execution_space, node_energies, 0.0);
+    if (direct_foundation_pipeline_enabled
+        && node_energies.extent(0) < static_cast<std::size_t>(num_nodes))
+        throw std::logic_error(
+            "Prepared foundation pipeline result views are undersized.");
+    if (uses_prepared_execution(streamed_edges)) {
+        if (!direct_foundation_pipeline_enabled)
+            Kokkos::deep_copy(factorized_execution_space, node_energies, 0.0);
         Kokkos::deep_copy(factorized_execution_space, node_forces, 0.0);
         if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active) {
             Kokkos::deep_copy(factorized_execution_space, atom_forces, 0.0);
@@ -400,51 +1518,64 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
                 0.0);
         }
     } else {
-        Kokkos::deep_copy(node_energies, 0.0);
+        // Same C-path ZBL initializer contract as the prepared branch.
+        if (!direct_foundation_pipeline_enabled)
+            Kokkos::deep_copy(node_energies, 0.0);
         Kokkos::deep_copy(node_forces, 0.0);
     }
     begin_execution_parameter_gradients();
 
-    if (streamed_edges != MACEStreamedEdgesMode::materialized
-        && !mace_uses_prepared_execution(streamed_edges)
-        && !streamed_schedule_prepared)
-        prepare_streamed_edge_schedule(
-            num_nodes, static_cast<int>(neigh_indices.extent(0)), num_neigh);
-    if (mace_uses_prepared_execution(streamed_edges)
+    if (uses_prepared_execution(streamed_edges)
         && execution_graph_generation == 0)
         prepare_factorized_schedule(
             num_nodes, static_cast<int>(neigh_indices.extent(0)),
             num_neigh, neigh_indices);
-    if (has_zbl && !single_layer_tiled_plan_active
+    if (direct_foundation_pipeline_enabled) {
+        // One producer owns compact geometry, inverse densities, directed
+        // forces, and node-energy initialization for production and cursors.
+        foundation_pipeline_begin(
+            num_nodes, xyz, r, pipeline_positions_geometry);
+    } else if (has_zbl && !single_layer_tiled_plan_active
         && !dual_layer_tiled_plan_active) {
         if (use_compact_edge_geometry())
             zbl.compute_ZBL(
                 factorized_execution_space,
                 num_nodes, node_types, num_neigh, neigh_types,
                 atomic_numbers, streamed_first_neigh, r,
-                execution_prepared_unit_direction, node_energies, node_forces);
+                execution_prepared_unit_direction, node_energies, node_forces,
+                0, alchemical_node_weights, alchemical_edge_weights);
         else if (use_factorized_async_inference())
             zbl.compute_ZBL(
                 factorized_execution_space,
                 num_nodes, node_types, num_neigh, neigh_types,
                 atomic_numbers, streamed_first_neigh, r, xyz,
-                node_energies, node_forces);
+                node_energies, node_forces,
+                0, alchemical_node_weights, alchemical_edge_weights);
         else
             zbl.compute_ZBL(
                 num_nodes, node_types, num_neigh, neigh_types,
                 atomic_numbers, r, xyz, node_energies, node_forces);
     }
-    if (mace_uses_prepared_execution(streamed_edges))
+    if (uses_prepared_execution(streamed_edges))
         begin_factorized_observation(
             num_nodes, static_cast<int>(neigh_indices.extent(0)));
-    if (streamed_edges != MACEStreamedEdgesMode::generic
-        && !mace_uses_prepared_execution(streamed_edges))
-        compute_R0(num_nodes, node_types, num_neigh, neigh_types, r);
-    if (!single_layer_readout
-        && streamed_edges == MACEStreamedEdgesMode::materialized)
-        compute_R1(num_nodes, node_types, num_neigh, neigh_types, r);
-    if (!single_layer_tiled_plan_active && !dual_layer_tiled_plan_active)
+    if (!single_layer_tiled_plan_active && !dual_layer_tiled_plan_active
+        && !direct_foundation_pipeline_enabled)
+        // The pipeline stages harmonics from packed edge geometry inside
+        // the generated R0 kernels, so C never runs the separate compute_Y
+        // pass.
         compute_Y(xyz, r, use_factorized_async_inference());
+
+    // The whole-pipeline request is checked above, before any result mutation.
+    if (direct_foundation_pipeline_enabled) {
+        execute_foundation_pipeline(num_nodes);
+        factorized_evaluation_fence_count += 1;
+        factorized_last_evaluation_ms = std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-evaluation_start).count();
+        if (execution_graph_generation != 0)
+            complete_factorized_prepared_evaluation(execution_graph_generation);
+        return;
+    }
 
     if (dual_layer_tiled_plan_active) {
         compute_dual_layer_tiled(
@@ -472,12 +1603,8 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
         return;
     }
 
-    if (streamed_edges == MACEStreamedEdgesMode::generic
-        || mace_uses_prepared_execution(streamed_edges))
-        compute_A0_streamed(num_nodes, node_types, num_neigh, neigh_types, r);
-    else
-        compute_A0(num_nodes, node_types, num_neigh, neigh_types);
-    if (mace_uses_prepared_execution(streamed_edges))
+    compute_A0_streamed(num_nodes, node_types, num_neigh, neigh_types, r);
+    if (uses_prepared_execution(streamed_edges))
         capture_standard_r0_output(num_nodes);
     compute_A0_scaled(num_nodes, node_types, num_neigh, neigh_types, r);
     if (use_m0_module())
@@ -490,33 +1617,27 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
     if (single_layer_readout) {
         compute_M1(num_nodes, node_types);
         compute_H2(num_nodes, node_types);
+        prepare_model_readouts(num_nodes);
         compute_readouts(num_nodes, node_types, false, false);
+        evaluate_model_after_readouts(num_nodes);
         reverse_H2(num_nodes, node_types, false);
         reverse_M1(num_nodes, node_types);
     } else {
         const bool execution_direct_r1 =
-            mace_uses_prepared_execution(streamed_edges)
+            uses_prepared_execution(streamed_edges)
             && use_factorized_direct_inference();
         if (execution_direct_r1)
             release_factorized_stateful_workspace();
-        if (streamed_edges == MACEStreamedEdgesMode::materialized)
-            compute_Phi1(num_nodes, num_neigh, neigh_indices);
-        else if (!mace_uses_prepared_execution(streamed_edges)
-                 || execution_direct_r1) {
-            if (execution_direct_r1 && use_factorized_direct_jit_forward())
-                compute_Phi1_streamed_jit(
-                    num_nodes, node_types, num_neigh, neigh_indices, neigh_types, r);
-            else
-                compute_Phi1_streamed(
-                    num_nodes, node_types, num_neigh, neigh_indices, neigh_types, r);
-        }
-        if (mace_uses_prepared_execution(streamed_edges)
+        if (execution_direct_r1)
+            compute_Phi1_streamed_jit(
+                num_nodes, node_types, num_neigh, neigh_indices, neigh_types, r);
+        if (uses_prepared_execution(streamed_edges)
             && !execution_direct_r1) {
             compute_factorized(
                 num_nodes, node_types, num_neigh, neigh_indices, neigh_types, r);
         }
-        else if ((!mace_uses_prepared_execution(streamed_edges)
-                 || execution_direct_r1)
+        else if ((!uses_prepared_execution(streamed_edges)
+                  || execution_direct_r1)
                  && !use_receiver_local_phi1()
                  && !use_channel_tiled_phi1()) {
             prepare_A1_scale_factors(
@@ -527,12 +1648,14 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
         compute_M1(num_nodes, node_types);
         compute_H2(num_nodes, node_types);
 
+        prepare_model_readouts(num_nodes);
         compute_readouts(num_nodes, node_types, false, false);
+        evaluate_model_after_readouts(num_nodes);
 
         reverse_H2(num_nodes, node_types, false);
         reverse_M1(num_nodes, node_types);
         reverse_A1_scaled(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
-        if (mace_uses_prepared_execution(streamed_edges)) {
+        if (uses_prepared_execution(streamed_edges)) {
             if (execution_direct_r1) {
                 if (!use_receiver_local_phi1() && !use_channel_tiled_phi1())
                     reverse_A1(
@@ -555,12 +1678,6 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
                 std::chrono::duration<double,std::milli>(
                     std::chrono::steady_clock::now()-parameter_start).count();
         }
-        if (streamed_edges == MACEStreamedEdgesMode::materialized)
-            reverse_Phi1(num_nodes, num_neigh, neigh_indices, xyz, r, false, false);
-        else if (!mace_uses_prepared_execution(streamed_edges))
-            reverse_Phi1_streamed(
-                num_nodes, node_types, num_neigh, neigh_indices, neigh_types,
-                xyz, r, false, false);
     }
 
     reverse_H1(num_nodes);
@@ -569,16 +1686,12 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
     else
         reverse_M0(num_nodes, node_types);
     reverse_A0_scaled(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
-    if (mace_uses_prepared_execution(streamed_edges))
+    if (uses_prepared_execution(streamed_edges))
         begin_standard_r0_reverse_observation(
             num_nodes, static_cast<int>(neigh_indices.extent(0)));
-    if (streamed_edges == MACEStreamedEdgesMode::generic
-        || mace_uses_prepared_execution(streamed_edges))
-        reverse_A0_streamed(
-            num_nodes, node_types, num_neigh, neigh_types, xyz, r);
-    else
-        reverse_A0(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
-    if (mace_uses_prepared_execution(streamed_edges)) {
+    reverse_A0_streamed(
+        num_nodes, node_types, num_neigh, neigh_types, xyz, r);
+    if (uses_prepared_execution(streamed_edges)) {
         finish_standard_r0_reverse_observation();
         if (execution_parameter_gradients_enabled) {
             const auto parameter_start = std::chrono::steady_clock::now();
@@ -601,11 +1714,14 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
                     std::chrono::steady_clock::now()-density_start).count();
             execution_parameter_gradients_ready = true;
         }
+        before_model_evaluation_fence();
         factorized_execution_space.fence("Execution R1 energy and force evaluation");
         factorized_evaluation_fence_count += 1;
+        after_model_evaluation_fence();
         factorized_last_evaluation_ms = std::chrono::duration<double,std::milli>(
             std::chrono::steady_clock::now()-evaluation_start).count();
     }
+    finish_model_evaluation(num_nodes);
     if (execution_graph_generation != 0)
         complete_factorized_prepared_evaluation(execution_graph_generation);
 }
@@ -626,8 +1742,8 @@ void MACEKokkos<Precision>::compute_single_layer_tiled(
     if (!single_layer_tiled_plan_active || !single_layer_readout)
         throw std::logic_error(
             "Single-layer tiled execution was entered without an active plan.");
-    if (single_layer_workspace_active_capacity <= 0
-        || single_layer_workspace_arena.data() == nullptr)
+    if (num_receivers > 0 && (single_layer_workspace_active_capacity <= 0
+        || single_layer_workspace_arena.data() == nullptr))
         throw std::logic_error(
             "Single-layer tiled workspace was not prepared with the graph.");
 
@@ -763,8 +1879,8 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled(
     if (!dual_layer_tiled_plan_active || single_layer_readout)
         throw std::logic_error(
             "Dual-layer tiled execution was entered without an active plan.");
-    if (dual_layer_workspace_active_capacity <= 0
-        || dual_layer_workspace_arena.data() == nullptr
+    if ((num_receivers > 0 && (dual_layer_workspace_active_capacity <= 0
+            || dual_layer_workspace_arena.data() == nullptr))
         || dual_layer_graph_h1.extent_int(0) < execution_prepared_num_feature_nodes
         || dual_layer_graph_h1_adjoint.extent_int(0)
             < execution_prepared_num_feature_nodes)
@@ -810,23 +1926,31 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
         || phase < 1 || phase > 3)
         throw std::logic_error("Invalid dual-layer tiled evaluation phase.");
     if (h1_affine_v4()
-        && (h1_affine_graph_M0_scalar.extent_int(0) < execution_prepared_num_feature_nodes
+        && (h1_affine_graph_M0_scalar.extent_int(0)
+                < execution_prepared_num_feature_nodes
             || h1_affine_graph_M0_direct_adj.extent_int(0)
                 < execution_prepared_num_feature_nodes
-            || h1_affine_M0_scalar.extent_int(0) < dual_layer_workspace_active_capacity
-            || h1_affine_M0_direct_adj.extent_int(0) < dual_layer_workspace_active_capacity))
+            || h1_affine_M0_scalar.extent_int(0)
+                < dual_layer_workspace_active_capacity
+            || h1_affine_M0_direct_adj.extent_int(0)
+                < dual_layer_workspace_active_capacity))
         throw std::logic_error(
-            "Dual-layer tiled m0_composite state was not prepared with the graph.");
+            "Dual-layer tiled format-4 affine state was not prepared with the graph.");
     const auto all_node_types =
         Kokkos::View<const int*>(execution_prepared_node_types);
     const auto all_num_neigh =
         Kokkos::View<const int*>(execution_prepared_num_neigh);
-    const auto all_node_energies = node_energies_storage;
+    const auto all_node_energies = Kokkos::subview(
+        node_energies_storage,
+        Kokkos::make_pair(
+            std::size_t(0), static_cast<std::size_t>(num_receivers)));
     const auto receiver_features = execution_prepared_receiver_feature_indices;
     const bool identity_receiver_features = receiver_features.extent(0) == 0;
+    // Identity-mapped receivers can use their graph H1 rows directly.
+    const bool graph_rows = execution_receiver_feature_rows_identity;
     const int capacity = dual_layer_workspace_active_capacity;
-    const int num_tiles = num_receivers/capacity
-        +(num_receivers%capacity != 0);
+    const int num_tiles = num_receivers == 0 ? 0
+        : num_receivers/capacity+(num_receivers%capacity != 0);
     std::size_t evaluation_batches = 0;
 
     const auto tile_bounds = [&] (const int tile) {
@@ -908,11 +2032,23 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
             bind_dual_layer_phase2_workspace(receiver_begin, receiver_count);
         else
             bind_dual_layer_phase3_workspace(receiver_begin, receiver_count);
+        if (graph_rows) {
+            const auto rows = Kokkos::make_pair(
+                static_cast<std::size_t>(receiver_begin),
+                static_cast<std::size_t>(receiver_end));
+            const auto adjoint_rows = Kokkos::subview(
+                dual_layer_graph_h1_adjoint, rows, Kokkos::ALL, Kokkos::ALL);
+            // Phase 3 binds H1 and its adjoint to one slot, as its workspace bind does.
+            H1 = phase == 3 ? adjoint_rows : Kokkos::subview(
+                dual_layer_graph_h1, rows, Kokkos::ALL, Kokkos::ALL);
+            H1_adj = adjoint_rows;
+        }
         auto [batch_node_types, batch_num_neigh, batch_neigh_indices,
               batch_neigh_types, batch_r] = prepare_tile(
                   receiver_begin, receiver_end, edge_begin, edge_end);
         const auto batch_xyz = single_layer_workspace_xyz;
-        Kokkos::deep_copy(factorized_execution_space, node_forces, 0.0);
+        if (phase != 1 || has_zbl)
+            Kokkos::deep_copy(factorized_execution_space, node_forces, 0.0);
         if (phase == 1) {
             if (has_zbl) {
                 if (use_compact_edge_geometry())
@@ -947,22 +2083,23 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
             const auto tile_h1_adjoint = H1_adj;
             const auto graph_h1 = dual_layer_graph_h1;
             const auto graph_h1_adjoint = dual_layer_graph_h1_adjoint;
-            Kokkos::parallel_for(
-                "MACEKokkos::scatter_dual_layer_phase1_state",
-                Kokkos::MDRangePolicy<decltype(factorized_execution_space),
-                    Kokkos::Rank<3>>(
-                    factorized_execution_space, {0,0,0},
-                    {receiver_count,num_LM,num_channels}),
-                KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
-                    const int global_receiver = receiver_begin+receiver;
-                    const int feature = identity_receiver_features
-                        ? global_receiver : receiver_features(global_receiver);
-                    graph_h1(feature,LM,k) = tile_h1(receiver,LM,k);
-                    graph_h1_adjoint(feature,LM,k) =
-                        tile_h1_adjoint(receiver,LM,k);
-                });
+            if (!graph_rows) {
+                Kokkos::parallel_for(
+                    "MACEKokkos::scatter_dual_layer_phase1_state",
+                    Kokkos::MDRangePolicy<decltype(factorized_execution_space),
+                        Kokkos::Rank<3>>(
+                        factorized_execution_space, {0,0,0},
+                        {receiver_count,num_LM,num_channels}),
+                    KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
+                        const int global_receiver = receiver_begin+receiver;
+                        const int feature = identity_receiver_features
+                            ? global_receiver : receiver_features(global_receiver);
+                        graph_h1(feature,LM,k) = tile_h1(receiver,LM,k);
+                        graph_h1_adjoint(feature,LM,k) =
+                            tile_h1_adjoint(receiver,LM,k);
+                    });
+            }
             if (h1_affine_v4()) {
-                // Keep the receiver's scalar M0 block for phase 2 (skip input).
                 const auto tile_m0 = h1_affine_M0_scalar;
                 const auto graph_m0 = h1_affine_graph_M0_scalar;
                 Kokkos::parallel_for(
@@ -977,27 +2114,30 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
                             ? global_receiver : receiver_features(global_receiver);
                         graph_m0(feature,k) = tile_m0(receiver,0,k);
                     });
-                complete_device_stage("MACEKokkos::scatter_dual_layer_phase1_m0_composite");
+                complete_device_stage(
+                    "MACEKokkos::scatter_dual_layer_phase1_m0_composite");
             }
         } else if (phase == 2) {
             const auto tile_h1 = H1;
             const auto tile_h1_adjoint = H1_adj;
             const auto graph_h1 = dual_layer_graph_h1;
             const auto graph_h1_adjoint = dual_layer_graph_h1_adjoint;
-            Kokkos::parallel_for(
-                "MACEKokkos::gather_dual_layer_phase2_state",
-                Kokkos::MDRangePolicy<decltype(factorized_execution_space),
-                    Kokkos::Rank<3>>(
-                    factorized_execution_space, {0,0,0},
-                    {receiver_count,num_LM,num_channels}),
-                KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
-                    const int global_receiver = receiver_begin+receiver;
-                    const int feature = identity_receiver_features
-                        ? global_receiver : receiver_features(global_receiver);
-                    tile_h1(receiver,LM,k) = graph_h1(feature,LM,k);
-                    tile_h1_adjoint(receiver,LM,k) =
-                        graph_h1_adjoint(feature,LM,k);
-                });
+            if (!graph_rows) {
+                Kokkos::parallel_for(
+                    "MACEKokkos::gather_dual_layer_phase2_state",
+                    Kokkos::MDRangePolicy<decltype(factorized_execution_space),
+                        Kokkos::Rank<3>>(
+                        factorized_execution_space, {0,0,0},
+                        {receiver_count,num_LM,num_channels}),
+                    KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
+                        const int global_receiver = receiver_begin+receiver;
+                        const int feature = identity_receiver_features
+                            ? global_receiver : receiver_features(global_receiver);
+                        tile_h1(receiver,LM,k) = graph_h1(feature,LM,k);
+                        tile_h1_adjoint(receiver,LM,k) =
+                            graph_h1_adjoint(feature,LM,k);
+                    });
+            }
             compute_Y(batch_xyz, batch_r, true, 0, edge_count);
             H1 = dual_layer_graph_h1;
             H1_adj = dual_layer_graph_h1_adjoint;
@@ -1013,6 +2153,9 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
             if (h1_affine_v4()) {
                 const auto tile_m0 = h1_affine_M0_scalar;
                 const auto graph_m0 = h1_affine_graph_M0_scalar;
+                // reverse_H2 adds to the direct M0 adjoint of the tile rows,
+                // which still hold the previous tile's: clear them per tile.
+                const auto tile_direct = h1_affine_M0_direct_adj;
                 Kokkos::parallel_for(
                     "MACEKokkos::gather_dual_layer_phase2_m0_composite",
                     Kokkos::MDRangePolicy<decltype(factorized_execution_space),
@@ -1024,8 +2167,10 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
                         const int feature = identity_receiver_features
                             ? global_receiver : receiver_features(global_receiver);
                         tile_m0(receiver,0,k) = graph_m0(feature,k);
+                        tile_direct(receiver,k) = 0.0;
                     });
-                complete_device_stage("MACEKokkos::gather_dual_layer_phase2_m0_composite");
+                complete_device_stage(
+                    "MACEKokkos::gather_dual_layer_phase2_m0_composite");
             }
             compute_H2(receiver_count, batch_node_types);
             compute_readout_2(receiver_count);
@@ -1045,25 +2190,28 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
                             ? global_receiver : receiver_features(global_receiver);
                         graph_direct(feature,k) = tile_direct(receiver,k);
                     });
-                complete_device_stage("MACEKokkos::scatter_dual_layer_phase2_m0_composite_adjoint");
+                complete_device_stage(
+                    "MACEKokkos::scatter_dual_layer_phase2_m0_composite_adjoint");
             }
             reverse_M1(receiver_count, batch_node_types);
             reverse_A1_scaled(
                 receiver_count, batch_node_types, batch_num_neigh,
                 batch_neigh_types, batch_xyz, batch_r);
-            Kokkos::parallel_for(
-                "MACEKokkos::scatter_dual_layer_phase2_receiver_adjoint",
-                Kokkos::MDRangePolicy<decltype(factorized_execution_space),
-                    Kokkos::Rank<3>>(
-                    factorized_execution_space, {0,0,0},
-                    {receiver_count,num_LM,num_channels}),
-                KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
-                    const int global_receiver = receiver_begin+receiver;
-                    const int feature = identity_receiver_features
-                        ? global_receiver : receiver_features(global_receiver);
-                    graph_h1_adjoint(feature,LM,k) =
-                        tile_h1_adjoint(receiver,LM,k);
-                });
+            if (!graph_rows) {
+                Kokkos::parallel_for(
+                    "MACEKokkos::scatter_dual_layer_phase2_receiver_adjoint",
+                    Kokkos::MDRangePolicy<decltype(factorized_execution_space),
+                        Kokkos::Rank<3>>(
+                        factorized_execution_space, {0,0,0},
+                        {receiver_count,num_LM,num_channels}),
+                    KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
+                        const int global_receiver = receiver_begin+receiver;
+                        const int feature = identity_receiver_features
+                            ? global_receiver : receiver_features(global_receiver);
+                        graph_h1_adjoint(feature,LM,k) =
+                            tile_h1_adjoint(receiver,LM,k);
+                    });
+            }
             H1 = dual_layer_graph_h1;
             H1_adj = dual_layer_graph_h1_adjoint;
             dual_layer_active_tile = tile;
@@ -1080,19 +2228,21 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
         } else {
             const auto tile_h1_adjoint = H1_adj;
             const auto graph_h1_adjoint = dual_layer_graph_h1_adjoint;
-            Kokkos::parallel_for(
-                "MACEKokkos::gather_dual_layer_phase3_adjoint",
-                Kokkos::MDRangePolicy<decltype(factorized_execution_space),
-                    Kokkos::Rank<3>>(
-                    factorized_execution_space, {0,0,0},
-                    {receiver_count,num_LM,num_channels}),
-                KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
-                    const int global_receiver = receiver_begin+receiver;
-                    const int feature = identity_receiver_features
-                        ? global_receiver : receiver_features(global_receiver);
-                    tile_h1_adjoint(receiver,LM,k) =
-                        graph_h1_adjoint(feature,LM,k);
-                });
+            if (!graph_rows) {
+                Kokkos::parallel_for(
+                    "MACEKokkos::gather_dual_layer_phase3_adjoint",
+                    Kokkos::MDRangePolicy<decltype(factorized_execution_space),
+                        Kokkos::Rank<3>>(
+                        factorized_execution_space, {0,0,0},
+                        {receiver_count,num_LM,num_channels}),
+                    KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
+                        const int global_receiver = receiver_begin+receiver;
+                        const int feature = identity_receiver_features
+                            ? global_receiver : receiver_features(global_receiver);
+                        tile_h1_adjoint(receiver,LM,k) =
+                            graph_h1_adjoint(feature,LM,k);
+                    });
+            }
             compute_Y(batch_xyz, batch_r, true, 0, edge_count);
             compute_A0_streamed(
                 receiver_count, batch_node_types, batch_num_neigh,
@@ -1115,7 +2265,8 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
                             ? global_receiver : receiver_features(global_receiver);
                         tile_direct(receiver,k) = graph_direct(feature,k);
                     });
-                complete_device_stage("MACEKokkos::gather_dual_layer_phase3_m0_composite_adjoint");
+                complete_device_stage(
+                    "MACEKokkos::gather_dual_layer_phase3_m0_composite_adjoint");
                 h1_affine_direct_rows = receiver_count;
             }
             reverse_H1(receiver_count);
@@ -1131,8 +2282,10 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
                 batch_neigh_types, batch_xyz, batch_r,
                 receiver_begin, 0, edge_count);
         }
-        accumulate_single_layer_tiled_outputs(
-            receiver_begin, receiver_count, edge_begin, edge_count);
+        // Phase 1 writes edge forces through ZBL only.
+        if (phase != 1 || has_zbl)
+            accumulate_single_layer_tiled_outputs(
+                receiver_begin, receiver_count, edge_begin, edge_count);
         evaluation_batches += 1;
     }
 
@@ -1201,6 +2354,8 @@ void MACEKokkos<Precision>::accumulate_single_layer_tiled_outputs(
                 });
         });
 
+    if (!tiled_virial_accumulated)
+        return;
     if (stress_tensor.extent(0) != 9)
         Kokkos::realloc(stress_tensor, 9);
     const auto batch_virial = stress_tensor;
@@ -1248,11 +2403,23 @@ void MACEKokkos<Precision>::compute_node_energies_forces_field(
     Kokkos::View<const double*> electric_field,
     const std::uint64_t execution_graph_generation)
 {
+    require_whole_module_graph();
     const auto evaluation_start = std::chrono::steady_clock::now();
     if (!has_field_coupling)
         throw std::invalid_argument("MACEKokkos::compute_node_energies_forces_field requires field coupling.");
+    if (alchemical_weights_active())
+        throw std::invalid_argument(
+            "Whole-module field evaluation does not support alchemical coefficients; "
+            "use the staged MACEField route.");
+    if (direct_foundation_pipeline_enabled && execution_graph_generation == 0)
+        throw std::invalid_argument(
+            "direct_foundation_pipeline requires a nonzero prepared graph token.");
+    const bool pipeline_positions_geometry = direct_foundation_pipeline_enabled
+        && foundation_pipeline_positions_geometry_generation != 0
+        && foundation_pipeline_positions_geometry_generation
+            == factorized_prepared_graph_generation;
     if (execution_graph_generation != 0) {
-        if (!mace_uses_prepared_execution(streamed_edges))
+        if (!uses_prepared_execution(streamed_edges))
             throw std::invalid_argument(
                 "An execution graph token requires streamed_edges='direct'.");
         if (execution_graph_generation != factorized_prepared_graph_generation
@@ -1277,9 +2444,15 @@ void MACEKokkos<Precision>::compute_node_energies_forces_field(
         neigh_types = execution_prepared_neigh_types;
         factorized_prepared_evaluation_count += 1;
         factorized_topology_validation_skip_count += 1;
-    } else if (mace_uses_prepared_execution(streamed_edges)) {
+    } else if (uses_prepared_execution(streamed_edges)) {
         factorized_fallback_evaluation_count += 1;
     }
+    if (direct_foundation_pipeline_enabled
+        && !foundation_pipeline_admitted(
+            num_nodes, static_cast<int>(neigh_indices.extent(0)),
+            node_types, num_neigh, neigh_indices, neigh_types, xyz, r))
+        throw std::runtime_error(
+            "direct_foundation_pipeline was requested but the complete prepared graph is not admitted.");
 
     validate_graph_cardinality(
         static_cast<std::size_t>(num_nodes),
@@ -1292,7 +2465,7 @@ void MACEKokkos<Precision>::compute_node_energies_forces_field(
     begin_factorized_production_evaluation();
     const std::size_t directed_force_extent = 3*r.extent(0);
     if (execution_graph_generation != 0
-        && mace_uses_prepared_execution(streamed_edges)) {
+        && uses_prepared_execution(streamed_edges)) {
         ensure_execution_result_capacity(
             num_nodes, execution_prepared_num_feature_nodes,
             static_cast<int>(r.extent(0)));
@@ -1310,7 +2483,7 @@ void MACEKokkos<Precision>::compute_node_energies_forces_field(
         if (node_forces.size() != directed_force_extent)
             Kokkos::realloc(node_forces, directed_force_extent);
     }
-    if (mace_uses_prepared_execution(streamed_edges)) {
+    if (uses_prepared_execution(streamed_edges)) {
         Kokkos::deep_copy(factorized_execution_space, node_energies, 0.0);
         Kokkos::deep_copy(factorized_execution_space, node_forces, 0.0);
     } else {
@@ -1319,15 +2492,28 @@ void MACEKokkos<Precision>::compute_node_energies_forces_field(
     }
     begin_execution_parameter_gradients();
 
-    if (streamed_edges != MACEStreamedEdgesMode::materialized
-        && !mace_uses_prepared_execution(streamed_edges))
-        prepare_streamed_edge_schedule(
-            num_nodes, static_cast<int>(neigh_indices.extent(0)), num_neigh);
-    if (mace_uses_prepared_execution(streamed_edges)
+    if (uses_prepared_execution(streamed_edges)
         && execution_graph_generation == 0) {
         prepare_factorized_schedule(
             num_nodes, static_cast<int>(neigh_indices.extent(0)),
             num_neigh, neigh_indices);
+    }
+    if (direct_foundation_pipeline_enabled) {
+        // Same shared prologue as the field-free staged route, then the
+        // nine-stage bundle with field-coupled H1 legs.
+        foundation_pipeline_begin(
+            num_nodes, xyz, r, pipeline_positions_geometry);
+        if (uses_prepared_execution(streamed_edges))
+            begin_factorized_observation(
+                num_nodes, static_cast<int>(neigh_indices.extent(0)));
+        execute_foundation_pipeline(num_nodes, electric_field);
+        factorized_evaluation_fence_count += 1;
+        factorized_last_evaluation_ms = std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-evaluation_start).count();
+        if (execution_graph_generation != 0)
+            complete_factorized_prepared_evaluation(
+                execution_graph_generation);
+        return;
     }
     if (has_zbl) {
         if (use_compact_edge_geometry())
@@ -1347,22 +2533,13 @@ void MACEKokkos<Precision>::compute_node_energies_forces_field(
                 num_nodes, node_types, num_neigh, neigh_types,
                 atomic_numbers, r, xyz, node_energies, node_forces);
     }
-    if (mace_uses_prepared_execution(streamed_edges))
+    if (uses_prepared_execution(streamed_edges))
         begin_factorized_observation(
             num_nodes, static_cast<int>(neigh_indices.extent(0)));
-    if (streamed_edges != MACEStreamedEdgesMode::generic
-        && !mace_uses_prepared_execution(streamed_edges))
-        compute_R0(num_nodes, node_types, num_neigh, neigh_types, r);
-    if (streamed_edges == MACEStreamedEdgesMode::materialized)
-        compute_R1(num_nodes, node_types, num_neigh, neigh_types, r);
     compute_Y(xyz, r, use_factorized_async_inference());
 
-    if (streamed_edges == MACEStreamedEdgesMode::generic
-        || mace_uses_prepared_execution(streamed_edges))
-        compute_A0_streamed(num_nodes, node_types, num_neigh, neigh_types, r);
-    else
-        compute_A0(num_nodes, node_types, num_neigh, neigh_types);
-    if (mace_uses_prepared_execution(streamed_edges))
+    compute_A0_streamed(num_nodes, node_types, num_neigh, neigh_types, r);
+    if (uses_prepared_execution(streamed_edges))
         capture_standard_r0_output(num_nodes);
     compute_A0_scaled(num_nodes, node_types, num_neigh, neigh_types, r);
     if (use_m0_module())
@@ -1375,28 +2552,20 @@ void MACEKokkos<Precision>::compute_node_energies_forces_field(
     compute_H1_linear_up(num_nodes);
 
     const bool execution_direct_r1 =
-        mace_uses_prepared_execution(streamed_edges)
+        uses_prepared_execution(streamed_edges)
         && use_factorized_direct_inference();
     if (execution_direct_r1)
         release_factorized_stateful_workspace();
-    if (streamed_edges == MACEStreamedEdgesMode::materialized)
-        compute_Phi1(num_nodes, num_neigh, neigh_indices);
-    else if (!mace_uses_prepared_execution(streamed_edges)
-             || execution_direct_r1) {
-        if (execution_direct_r1 && use_factorized_direct_jit_forward())
-            compute_Phi1_streamed_jit(
-                num_nodes, node_types, num_neigh, neigh_indices, neigh_types, r);
-        else
-            compute_Phi1_streamed(
-                num_nodes, node_types, num_neigh, neigh_indices, neigh_types, r);
-    }
-    if (mace_uses_prepared_execution(streamed_edges)
+    if (execution_direct_r1)
+        compute_Phi1_streamed_jit(
+            num_nodes, node_types, num_neigh, neigh_indices, neigh_types, r);
+    if (uses_prepared_execution(streamed_edges)
         && !execution_direct_r1) {
         compute_factorized(
             num_nodes, node_types, num_neigh, neigh_indices, neigh_types, r);
     }
-    else if ((!mace_uses_prepared_execution(streamed_edges)
-             || execution_direct_r1)
+    else if ((!uses_prepared_execution(streamed_edges)
+              || execution_direct_r1)
              && !use_receiver_local_phi1()
              && !use_channel_tiled_phi1()) {
         prepare_A1_scale_factors(
@@ -1412,11 +2581,10 @@ void MACEKokkos<Precision>::compute_node_energies_forces_field(
     reverse_H2(num_nodes, node_types, false);
     reverse_M1(num_nodes, node_types);
     reverse_A1_scaled(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
-    if (mace_uses_prepared_execution(streamed_edges)) {
+    if (uses_prepared_execution(streamed_edges)) {
         if (execution_direct_r1) {
             if (!use_receiver_local_phi1() && !use_channel_tiled_phi1())
-                reverse_A1(
-                    num_nodes, !use_factorized_direct_jit_reverse());
+                reverse_A1(num_nodes, false);
             reverse_factorized_direct(
                 num_nodes, node_types, neigh_indices, neigh_types, xyz, r);
         } else {
@@ -1435,13 +2603,6 @@ void MACEKokkos<Precision>::compute_node_energies_forces_field(
             std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-parameter_start).count();
     }
-    if (streamed_edges == MACEStreamedEdgesMode::materialized)
-        reverse_Phi1(num_nodes, num_neigh, neigh_indices, xyz, r, false, false);
-    else if (!mace_uses_prepared_execution(streamed_edges))
-        reverse_Phi1_streamed(
-            num_nodes, node_types, num_neigh, neigh_indices, neigh_types,
-            xyz, r, false, false);
-
     reverse_H1_linear_up(num_nodes);
     reverse_field_H1(num_nodes, electric_field);
     reverse_H1_product(num_nodes);
@@ -1450,16 +2611,12 @@ void MACEKokkos<Precision>::compute_node_energies_forces_field(
     else
         reverse_M0(num_nodes, node_types);
     reverse_A0_scaled(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
-    if (mace_uses_prepared_execution(streamed_edges))
+    if (uses_prepared_execution(streamed_edges))
         begin_standard_r0_reverse_observation(
             num_nodes, static_cast<int>(neigh_indices.extent(0)));
-    if (streamed_edges == MACEStreamedEdgesMode::generic
-        || mace_uses_prepared_execution(streamed_edges))
-        reverse_A0_streamed(
-            num_nodes, node_types, num_neigh, neigh_types, xyz, r);
-    else
-        reverse_A0(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
-    if (mace_uses_prepared_execution(streamed_edges)) {
+    reverse_A0_streamed(
+        num_nodes, node_types, num_neigh, neigh_types, xyz, r);
+    if (uses_prepared_execution(streamed_edges)) {
         finish_standard_r0_reverse_observation();
         if (execution_parameter_gradients_enabled) {
             const auto parameter_start = std::chrono::steady_clock::now();
@@ -1499,6 +2656,9 @@ void MACEKokkos<Precision>::compute_factorized_single_layer_distributed_evaluati
     Kokkos::View<const double*> r,
     const std::uint64_t execution_graph_generation)
 {
+    if (direct_foundation_pipeline_enabled)
+        throw std::invalid_argument(
+            "direct_foundation_pipeline does not support distributed evaluation.");
     if (!single_layer_readout || has_field_coupling)
         throw std::invalid_argument(
             "Complete distributed evaluation requires a standard single-layer model.");
@@ -1561,6 +2721,9 @@ compute_factorized_single_layer_distributed_positions_evaluation(
     Kokkos::View<const double*> positions,
     const std::uint64_t execution_graph_generation)
 {
+    if (direct_foundation_pipeline_enabled)
+        throw std::invalid_argument(
+            "direct_foundation_pipeline does not support distributed evaluation.");
     if (!single_layer_readout || has_field_coupling
         || !single_layer_tiled_plan_active)
         throw std::invalid_argument(
@@ -1618,6 +2781,9 @@ void MACEKokkos<Precision>::begin_factorized_distributed_positions_evaluation(
     Kokkos::View<const double*> positions,
     const std::uint64_t execution_graph_generation)
 {
+    if (direct_foundation_pipeline_enabled)
+        throw std::invalid_argument(
+            "direct_foundation_pipeline does not support distributed evaluation.");
     if (!dual_layer_tiled_plan_active || single_layer_readout
         || has_field_coupling)
         throw std::invalid_argument(
@@ -1662,10 +2828,17 @@ void MACEKokkos<Precision>::begin_factorized_distributed_evaluation(
     Kokkos::View<const double*> r,
     const std::uint64_t execution_graph_generation)
 {
+    validate_model_capability(MACEModelCapability::distributed_prepared);
+    if (alchemical_weights_active())
+        throw std::invalid_argument(
+            "Alchemical coefficients do not support distributed evaluation.");
+    if (direct_foundation_pipeline_enabled)
+        throw std::invalid_argument(
+            "direct_foundation_pipeline does not support distributed evaluation.");
     if (factorized_distributed_phase != FactorizedDistributedPhase::idle)
         throw std::logic_error(
             "A factorized distributed evaluation is already active.");
-    if (!mace_uses_prepared_execution(streamed_edges))
+    if (!uses_prepared_execution(streamed_edges))
         throw std::invalid_argument(
             "Distributed prepared evaluation requires streamed_edges='direct'.");
     if (execution_graph_generation == 0
@@ -1717,6 +2890,7 @@ void MACEKokkos<Precision>::begin_factorized_distributed_evaluation(
                 factorized_execution_space,
                 dual_layer_graph_h1_adjoint, Precision(0));
             single_layer_tiled_outputs_ready = false;
+            tiled_virial_accumulated = tiled_virial_requested;
             begin_execution_parameter_gradients();
             begin_factorized_observation(num_receivers, execution_active_edges);
             compute_dual_layer_tiled_phase1(num_receivers);
@@ -1837,6 +3011,9 @@ void MACEKokkos<Precision>::continue_factorized_distributed_evaluation(
     Kokkos::View<Precision***,Kokkos::LayoutRight> communicated_h1,
     Kokkos::View<const double*> electric_field)
 {
+    if (direct_foundation_pipeline_enabled)
+        throw std::invalid_argument(
+            "direct_foundation_pipeline does not support distributed evaluation.");
     if (factorized_distributed_phase
         != FactorizedDistributedPhase::prefix_complete)
         throw std::logic_error(
@@ -1922,14 +3099,9 @@ void MACEKokkos<Precision>::continue_factorized_distributed_evaluation(
     if (execution_direct_r1)
         release_factorized_stateful_workspace();
     if (execution_direct_r1) {
-        if (use_factorized_direct_jit_forward())
-            compute_Phi1_streamed_jit(
-                num_receivers, node_types, num_neigh,
-                neigh_indices, neigh_types, r);
-        else
-            compute_Phi1_streamed(
-                num_receivers, node_types, num_neigh,
-                neigh_indices, neigh_types, r);
+        compute_Phi1_streamed_jit(
+            num_receivers, node_types, num_neigh,
+            neigh_indices, neigh_types, r);
         if (!use_receiver_local_phi1() && !use_channel_tiled_phi1()) {
             prepare_A1_scale_factors(
                 num_receivers, node_types, num_neigh, neigh_types, r);
@@ -1952,8 +3124,7 @@ void MACEKokkos<Precision>::continue_factorized_distributed_evaluation(
         num_receivers, node_types, num_neigh, neigh_types, xyz, r);
     if (execution_direct_r1) {
         if (!use_receiver_local_phi1() && !use_channel_tiled_phi1())
-            reverse_A1(
-                num_receivers, !use_factorized_direct_jit_reverse());
+            reverse_A1(num_receivers, false);
         reverse_factorized_direct(
             num_receivers, node_types, neigh_indices, neigh_types, xyz, r);
     } else {
@@ -1985,6 +3156,9 @@ void MACEKokkos<Precision>::continue_factorized_distributed_evaluation(
 template <typename Precision>
 void MACEKokkos<Precision>::finish_factorized_distributed_evaluation()
 {
+    if (direct_foundation_pipeline_enabled)
+        throw std::invalid_argument(
+            "direct_foundation_pipeline does not support distributed evaluation.");
     if (factorized_distributed_phase
         != FactorizedDistributedPhase::middle_complete)
         throw std::logic_error(

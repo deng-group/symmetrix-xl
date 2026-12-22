@@ -1,4 +1,4 @@
-"""Qualify 1/2/4/8-thread non-compiled/direct MACEField OpenMP correctness."""
+"""Qualify 1/2/4/8-thread direct MACEField OpenMP correctness."""
 
 from __future__ import annotations
 
@@ -214,10 +214,9 @@ def _worker(args) -> int:
     atoms.info["electric_field"] = np.asarray(args.electric_field, dtype=float)
     calculator = Symmetrix(
         args.model,
-        use_kokkos=True,
         dtype=args.dtype,
         streamed_edges=args.worker_mode,
-        low_memory=args.worker_mode == "direct",
+        low_memory=True,
     )
     for _ in range(args.warmups):
         calculator.calculate(atoms, properties=PROPERTIES)
@@ -388,8 +387,8 @@ def _parser():
     parser.add_argument(
         "--modes",
         nargs="+",
-        choices=("non-compiled", "generic", "direct"),
-        default=("non-compiled", "direct"),
+        choices=("direct",),
+        default=("direct",),
     )
     parser.add_argument(
         "--cpu-sets",
@@ -413,7 +412,7 @@ def _parser():
     parser.add_argument("--worker-output", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
         "--worker-mode",
-        choices=("non-compiled", "generic", "direct"),
+        choices=("direct",),
         help=argparse.SUPPRESS,
     )
     parser.add_argument("--worker-cpu-set", help=argparse.SUPPRESS)
@@ -491,10 +490,7 @@ def main(argv=None) -> int:
                 m0_tile=tile,
             )
 
-    reference_key = next(
-        (key for key in ("non-compiled-1", "generic-1", "direct-1") if key in workers),
-        "direct-1",
-    )
+    reference_key = "direct-1"
     reference = workers[reference_key]
     passed = True
     differences = {}
@@ -523,13 +519,17 @@ def main(argv=None) -> int:
         captured_scale_adjoint = (
             worker["standard_m0"]["input_scale_adjoint_launch_count"] > 0
         )
+        # Only the built-in M0 captures the A0 scale adjoint; the generated M0
+        # keeps A0 and the R0 reverse prepare reduces it.
+        builtin_m0 = worker["standard_m0"]["selected_executor"] != "runtime"
+        scale_adjoint_path = captured_scale_adjoint == builtin_m0
         tile_differences[tile] = {
-            "passed": result_passed and launched and captured_scale_adjoint,
+            "passed": result_passed and launched and scale_adjoint_path,
             "standard_m0_reverse_launched": launched,
             "input_scale_adjoint_captured": captured_scale_adjoint,
             "properties": result_differences,
         }
-        passed = passed and result_passed and launched and captured_scale_adjoint
+        passed = passed and result_passed and launched and scale_adjoint_path
 
     speedups = {}
     for mode in dict.fromkeys(args.modes):

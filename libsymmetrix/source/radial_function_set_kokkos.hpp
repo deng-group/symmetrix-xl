@@ -29,10 +29,19 @@ public:
     RadialFunctionSetKokkos();
     RadialFunctionSetKokkos(
         double h,
-        std::vector<std::vector<std::vector<double>>> node_values,
-        std::vector<std::vector<std::vector<double>>> node_derivatives,
+        const std::vector<std::vector<std::vector<double>>>& node_values,
+        const std::vector<std::vector<std::vector<double>>>& node_derivatives,
         double x0 = 0.0,
         double cutoff = std::numeric_limits<double>::quiet_NaN());
+    // Adopt an already fitted, contiguous table (edge, interval, power, function).
+    RadialFunctionSetKokkos(
+        double h,
+        Kokkos::View<const Precision****,Kokkos::LayoutRight> coefficients,
+        double x0, double cutoff);
+    static void fit_pair_coefficients(
+        Precision* output, double h,
+        const std::vector<std::vector<double>>& node_values,
+        const std::vector<std::vector<double>>& node_derivatives);
     void evaluate(
         const int num_nodes,
         Kokkos::View<const int*> node_types,
@@ -143,6 +152,32 @@ public:
             +c3*static_cast<Precision>(point.xxx);
         derivative = c1+c2*static_cast<Precision>(2.0*point.x)
             +c3*static_cast<Precision>(3.0*point.xx);
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    void evaluate_function_float(
+        int edge_type,
+        const CachedEvaluationPoint& point,
+        int function,
+        float& value,
+        float& derivative) const
+    {
+        if (point.interval < 0) {
+            value = 0.0f;
+            derivative = 0.0f;
+            return;
+        }
+        const float c0 = static_cast<float>(
+            coefficients(edge_type,point.interval,0,function));
+        const float c1 = static_cast<float>(
+            coefficients(edge_type,point.interval,1,function));
+        const float c2 = static_cast<float>(
+            coefficients(edge_type,point.interval,2,function));
+        const float c3 = static_cast<float>(
+            coefficients(edge_type,point.interval,3,function));
+        const float x = static_cast<float>(point.x);
+        value = c0+x*(c1+x*(c2+x*c3));
+        derivative = c1+x*(2.0f*c2+3.0f*x*c3);
     }
 
     KOKKOS_INLINE_FUNCTION

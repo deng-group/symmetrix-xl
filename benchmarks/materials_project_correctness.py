@@ -30,55 +30,54 @@ PROFILES = {
         "dtype": "float64",
         "execution_space": "CPU",
     },
-    "serial_f64": {
+    "cuda_direct_f64": {
         "kind": "symmetrix",
         "dtype": "float64",
         "extension": "cuda",
-        "use_kokkos": False,
-        "streamed_edges": "materialized",
+        "streamed_edges": "direct",
+        "jit": "required",
     },
-    "openmp_all_f64": {
+    "openmp_direct_f64": {
         "kind": "symmetrix",
         "dtype": "float64",
         "extension": "openmp",
-        "use_kokkos": True,
-        "streamed_edges": "all_interactions",
+        "streamed_edges": "direct",
+        "jit": "required",
         "m0": "runtime",
         "m1": "retained",
     },
-    "cuda_all_retained_f32": {
+    "cuda_direct_retained_f32": {
         "kind": "symmetrix",
         "dtype": "float32",
         "extension": "cuda",
-        "use_kokkos": True,
-        "streamed_edges": "all_interactions",
+        "streamed_edges": "direct",
+        "jit": "required",
         "m0": "runtime",
         "m1": "retained",
     },
-    "cuda_all_standard_m0_f32": {
+    "cuda_direct_standard_m0_f32": {
         "kind": "symmetrix",
         "dtype": "float32",
         "extension": "cuda",
-        "use_kokkos": True,
-        "streamed_edges": "all_interactions",
+        "streamed_edges": "direct",
+        "jit": "required",
         "m0": "standard",
         "m1": "retained",
     },
-    "cuda_all_standard_m0_m1_f32": {
+    "cuda_direct_standard_m0_m1_f32": {
         "kind": "symmetrix",
         "dtype": "float32",
         "extension": "cuda",
-        "use_kokkos": True,
-        "streamed_edges": "all_interactions",
+        "streamed_edges": "direct",
+        "jit": "required",
         "m0": "standard",
         "m1": "recompute",
     },
-    "cuda_factorized_f32": {
+    "cuda_direct_f32": {
         "kind": "symmetrix",
         "dtype": "float32",
         "extension": "cuda",
-        "use_kokkos": True,
-        "streamed_edges": "factorized",
+        "streamed_edges": "direct",
         "jit": "required",
         "m0": "automatic",
         "m1": "retained",
@@ -249,7 +248,7 @@ def _selection_report(calculator, profile):
         "cached",
     }:
         raise RuntimeError(
-            "required JIT specialization was not selected: " f"{report['jit_status']}"
+            f"required JIT specialization was not selected: {report['jit_status']}"
         )
     return report
 
@@ -314,11 +313,10 @@ def _worker(args):
         from symmetrix import Symmetrix
         from symmetrix import symmetrix as native
 
-        if profile["use_kokkos"] and not native._kokkos_is_initialized():
+        if not native._kokkos_is_initialized():
             native._init_kokkos()
         calculator = Symmetrix(
             args.model_json.resolve(),
-            use_kokkos=profile["use_kokkos"],
             dtype=profile["dtype"],
             streamed_edges=profile["streamed_edges"],
             jit=profile.get("jit", "off"),
@@ -330,11 +328,8 @@ def _worker(args):
 
         runtime = {
             "extension": _provenance(args.extension),
-            "execution_space": (
-                native._kokkos_default_execution_space()
-                if profile["use_kokkos"]
-                else "Serial evaluator"
-            ),
+            # The direct route runs on the build's default execution space.
+            "execution_space": native._kokkos_default_execution_space(),
         }
 
     results = []
@@ -568,9 +563,7 @@ def _extract(args):
     _bootstrap(args.source_root, args.extension)
     from symmetrix.extract_mace_data import extract_mace_data
 
-    data = extract_mace_data(
-        args.checkpoint.resolve(), head=args.head, radial_format="compact"
-    )
+    data = extract_mace_data(args.checkpoint.resolve(), head=args.head)
     args.output.resolve().write_text(json.dumps(data, separators=(",", ":")) + "\n")
 
 

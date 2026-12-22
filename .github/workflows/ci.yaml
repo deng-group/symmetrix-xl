@@ -2,14 +2,26 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore:
+    - 'docs/**'
+    - '**/*.md'
+    - '.github/ISSUE_TEMPLATE/**'
   push:
     branches:
     - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   pre-commit:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
     - name: Clone repo
       uses: actions/checkout@v6
@@ -20,6 +32,69 @@ jobs:
 
   symmetrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SYMMETRIX_TEST_MODEL_DOWNLOADS: "0"
+    steps:
+    - name: Clone repo
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential cmake git libopenblas-dev libfftw3-dev liblapack-dev ninja-build
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v8.3.2
+      with:
+        python-version: '3.12'
+        enable-cache: true
+    - name: Create python venv and install
+      run: |
+        uv venv --clear
+        source .venv/bin/activate
+        uv pip install scikit-build-core pybind11 ninja pytest numpy scipy ase matscipy sympy
+        source_fingerprint=$(python -c 'from pathlib import Path; from tools._symmetrix_build.source_provenance import symmetrix_source_fingerprint; print(symmetrix_source_fingerprint(Path.cwd()))')
+        uv pip install ./symmetrix \
+          --config-settings=build-dir="$RUNNER_TEMP/symmetrix-cpu-build" \
+          --config-settings="cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256=$source_fingerprint" \
+          --config-settings=cmake.define.SYMMETRIX_PARTICLE_MESH=ON
+        deactivate
+    - name: Run tests
+      run: |
+        source .venv/bin/activate
+        python -c "import symmetrix; print(symmetrix.__version__)"
+        python - <<'PY'
+        import importlib.util
+        for name in ("torch", "mace", "graph_longrange"):
+            assert importlib.util.find_spec(name) is None, name
+        PY
+        pytest -q -m 'not extended' symmetrix/test \
+          --ignore=symmetrix/test/test_extract_mace_data.py \
+          --ignore=symmetrix/test/test_mace_streamed_edges.py \
+          --ignore=symmetrix/test/test_polar_torch_baseline.py \
+          --ignore=symmetrix/test/test_single_layer_mace.py \
+          --ignore=symmetrix/test/test_jit_kokkos_integration.py \
+          --ignore=symmetrix/test/test_jit_device_artifact.py \
+          --ignore=symmetrix/test/test_mace_les_readout.py \
+          --ignore=symmetrix/test/test_jit_operator_cuda.py \
+          --ignore=symmetrix/test/test_mace_polar_frontend.py \
+          --ignore=symmetrix/test/test_bench_cli.py \
+          --ignore=symmetrix/test/test_family_registry.py \
+          --ignore=symmetrix/test/test_mh1.py \
+          --ignore=symmetrix/test/test_polar_s_direct.py
+        pytest -q \
+          symmetrix/test/test_polar_oracle_fixtures.py \
+          symmetrix/test/test_polar_end_to_end_fixtures.py \
+          symmetrix/test/test_mace_les_reference.py
+        deactivate
+        cd ../..
+
+  metatrain-mace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD: "1"
     steps:
     - name: Clone repo
       uses: actions/checkout@v6
@@ -38,19 +113,25 @@ jobs:
       run: |
         uv venv --clear
         source .venv/bin/activate
-        uv pip install ./symmetrix[test]
+        uv pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.5.*"
+        uv pip install \
+          "metatrain[mace]==2026.4.1" \
+          pytest
+        source_fingerprint=$(python -c 'from pathlib import Path; from tools._symmetrix_build.source_provenance import symmetrix_source_fingerprint; print(symmetrix_source_fingerprint(Path.cwd()))')
+        uv pip install ./symmetrix \
+          --config-settings=cmake.define.SYMMETRIX_HOST_ARCH=x86-64-v3 \
+          --config-settings="cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256=$source_fingerprint"
         deactivate
-    - name: Run tests
+    - name: Test native MACE import and metatrain export
       run: |
         source .venv/bin/activate
-        python -c "import symmetrix; print(symmetrix.__version__)"
-        cd symmetrix/test
-        pytest
+        pytest -q symmetrix/test/test_extract_mace_data.py \
+          -k metatrain_native_checkpoint_and_export_round_trip
         deactivate
-        cd ../..
 
   pair_symmetrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
     - name: Clone repo
       uses: actions/checkout@v6
@@ -59,7 +140,7 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y build-essential ccache cmake git libfftw3-dev libopenmpi-dev mpi-default-bin mpi-default-dev libblas-dev liblapack-dev
+        sudo apt-get install -y build-essential ccache cmake gfortran git libopenblas-dev libopenmpi-dev mpi-default-bin mpi-default-dev
     - name: Set up uv
       uses: astral-sh/setup-uv@v8.3.2
       with:
@@ -69,6 +150,7 @@ jobs:
       run: |
         uv venv --clear
         source .venv/bin/activate
+        uv pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.5.*"
         uv pip install pip pytest "./symmetrix" \
           "mace-torch @ git+https://github.com/mdi-group/mace-field.git@1.0.2"
         deactivate
@@ -77,14 +159,12 @@ jobs:
       with:
         path: ~/.cache/symmetrix/test-models
         key: symmetrix-test-models-macefield-1.0.2
-    - name: Clone LAMMPS and install pair style
+    - name: Clone pinned LAMMPS source
       run: |
-        source .venv/bin/activate
-        git clone -b release --depth 1 https://github.com/lammps/lammps.git
-        cd pair_symmetrix
-        chmod +x install.sh
-        ./install.sh ../lammps
-        deactivate
+        git init lammps
+        git -C lammps remote add origin https://github.com/lammps/lammps.git
+        git -C lammps fetch --depth 1 origin 0165101ce505734e8fb249694b22e295a7ab4182
+        git -C lammps checkout --detach FETCH_HEAD
     - name: Cache C++ compiler results
       uses: actions/cache@v4
       with:
@@ -95,35 +175,72 @@ jobs:
     - name: Build LAMMPS
       run: |
         source .venv/bin/activate
-        cd lammps
-        cmake \
-            -B build \
-            -D CMAKE_BUILD_TYPE=Release \
-            -D CMAKE_CXX_STANDARD=20 \
-            -D CMAKE_CXX_STANDARD_REQUIRED=ON \
-            -D BUILD_SHARED_LIBS=ON \
-            -D PKG_KOKKOS=ON \
-            -D Kokkos_ENABLE_SERIAL=ON \
-            -D Kokkos_ENABLE_OPENMP=ON \
-            -D BUILD_OMP=ON \
-            -D SYMMETRIX_HOST_ARCH=x86-64-v3 \
-            -D Kokkos_ARCH_NATIVE=OFF \
-            -D Kokkos_ENABLE_AGGRESSIVE_VECTORIZATION=ON \
-            -D SYMMETRIX_KOKKOS=ON \
-            -D CMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            cmake
-        cmake --build build -j 4
-        cd build
-        make install-python
+        python tools/symmetrix_build.py lammps \
+          --source "$GITHUB_WORKSPACE/lammps" \
+          --prefix "$RUNNER_TEMP/lammps-install" \
+          --build-root "$RUNNER_TEMP/symmetrix-lammps-build" \
+          --backend cpu \
+          --cpu-target x86-64-v3 \
+          --blas openblas \
+          --particle-mesh off \
+          --mpi on \
+          --install-python-module \
+          --lammps-cmake-define CMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          --jobs 4
+        test -x "$RUNNER_TEMP/lammps-install/bin/lmp"
+        "$RUNNER_TEMP/lammps-install/bin/lmp" -help | grep -F 'symmetrix/mace/kk'
+        python -c "from lammps import lammps; instance = lammps(cmdargs=['-screen', 'none']); instance.close()"
+        echo "SYMMETRIX_LAMMPS_EXECUTABLE=$RUNNER_TEMP/lammps-install/bin/lmp" >> "$GITHUB_ENV"
         deactivate
-    - name: Run tests
+
+    - name: Run required residual-first integration test
       run: |
         source .venv/bin/activate
-        cd pair_symmetrix/test/
-        python -m pytest
+        TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
+        SYMMETRIX_REQUIRE_LAMMPS_TESTS=1 \
+          pytest -q pair_symmetrix/test/test_pair_symmetrix_factorized_mpi.py \
+            -k test_manual_schedules_match_whole_model_for_residual_first_models
+        deactivate
+
+    - name: Run required two-rank regression tests
+      run: |
+        source .venv/bin/activate
+        SYMMETRIX_REQUIRE_LAMMPS_TESTS=1 \
+          pytest -q pair_symmetrix/test/test_pair_symmetrix_factorized_mpi.py \
+            pair_symmetrix/test/test_pair_symmetrix_hybrid_mpi.py \
+            -k 'test_direct_mpi_rank_without_atoms_matches_single_rank or test_mpi_message_passing_stops_on_a_type_filtered_overlay'
+        deactivate
+
+    - name: Run pair style test suite
+      env:
+        PRTE_MCA_rmaps_default_mapping_policy: ":oversubscribe"
+      run: |
+        source .venv/bin/activate
+        cd pair_symmetrix/test
+        TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
+          pytest -q -k 'not test_manual_schedules_match_whole_model_for_residual_first_models and not test_direct_mpi_rank_without_atoms_matches_single_rank and not test_mpi_message_passing_stops_on_a_type_filtered_overlay'
+        deactivate
+
+    - name: Run required LAMMPSlib ZBL pair style tests
+      run: |
+        source .venv/bin/activate
+        python -c "import lammps"
+        pytest -q symmetrix/test/test_lammpslib.py
+        deactivate
+
+    - name: Run required Polar pair style JIT tests
+      run: |
+        uv venv --clear "$RUNNER_TEMP/polar-jit-venv"
+        source "$RUNNER_TEMP/polar-jit-venv/bin/activate"
+        uv pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.5.*"
+        uv pip install pytest "mace-torch==0.3.16" ./symmetrix
+        SYMMETRIX_REQUIRE_LAMMPS_TESTS=1 \
+          pytest -q pair_symmetrix/test/test_pair_symmetrix_mace_polar_jit.py::test_polar_lammps_jit_matches_ase
+        deactivate
 
   extract-mace-model:
     runs-on: ubuntu-latest
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -161,8 +278,10 @@ jobs:
         uv venv --clear
         source .venv/bin/activate
         uv pip install --index-url https://download.pytorch.org/whl/cpu "${{ matrix.torch }}"
+        source_fingerprint=$(python -c 'from pathlib import Path; from tools._symmetrix_build.source_provenance import symmetrix_source_fingerprint; print(symmetrix_source_fingerprint(Path.cwd()))')
         uv pip install "${{ matrix.mace-torch }}" pytest \
           --config-settings=cmake.define.SYMMETRIX_HOST_ARCH=x86-64-v3 \
+          --config-settings="cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256=$source_fingerprint" \
           "./symmetrix[mace]"
         deactivate
     - name: Cache test models
@@ -175,6 +294,16 @@ jobs:
         source .venv/bin/activate
         PYTHONPATH=symmetrix/test python -c "from model_downloads import macefield_model_path; print(macefield_model_path())"
         deactivate
+    - name: Test standard MACE and Polar contracts
+      if: matrix.mace-torch == 'mace-torch==0.3.16'
+      run: |
+        source .venv/bin/activate
+        cd symmetrix/test
+        pytest -q \
+          test_bench_cli.py \
+          test_family_registry.py \
+          test_polar_s_direct.py
+        deactivate
     - name: Test compact MACEField conversion and ASE integration
       if: matrix.mace_field_compatible
       env:
@@ -184,14 +313,16 @@ jobs:
         cd symmetrix/test
         pytest -q \
           test_extract_mace_data.py \
+          test_jit_device_artifact.py \
+          test_mace_les_readout.py \
           test_field_calculators.py \
           test_macefield_native.py \
           test_macefield_indexing_source.py \
           test_mace_streamed_edges.py \
           test_symmetrix_calc.py::test_compact_macefield_calculator_replaces_active_composition_cache \
           test_symmetrix_calc.py::test_macefield_native_json_ase_response_properties_match_pytorch \
-          test_symmetrix_calc.py::test_macefield_json_kokkos_response_properties_match_native \
-          test_mace_streamed_edges.py::test_legacy_pair_spline_models_warn_and_default_to_legacy
+          test_symmetrix_calc.py::test_macefield_json_with_kokkos_requested_constructs_kokkos_evaluator \
+          test_mace_streamed_edges.py::test_pair_spline_models_are_refused_with_reexport_guidance
         deactivate
     - name: Cache MACE-MH-1 checkpoint
       if: matrix.mace_field_compatible
@@ -254,15 +385,35 @@ jobs:
         name: mh1-test-logs
         path: /tmp/mh1-logs/
         if-no-files-found: ignore
+    - name: Cache pinned MACE-OFF23 checkpoint
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/symmetrix/mace-off23/MACE-OFF23_small.model
+        key: mace-off23-small-165cce4cfec5a34b9c64d4ebf95de15d71106bb584b7291c8470f0749977c46f
+    - name: Download and verify pinned MACE-OFF23 checkpoint
+      run: |
+        model="$HOME/.cache/symmetrix/mace-off23/MACE-OFF23_small.model"
+        checksum=165cce4cfec5a34b9c64d4ebf95de15d71106bb584b7291c8470f0749977c46f
+        mkdir -p "$(dirname "$model")"
+        if ! echo "$checksum  $model" | sha256sum --check --strict; then
+          trap 'rm -f "$model.part"' EXIT
+          curl --fail --location --retry 5 --retry-all-errors \
+            --connect-timeout 30 --max-time 120 --retry-max-time 600 \
+            https://raw.githubusercontent.com/ACEsuit/mace-off/91a78c5a9c300d1104700d9352c8bfe449227737/mace_off23/MACE-OFF23_small.model \
+            --output "$model.part"
+          echo "$checksum  $model.part" | sha256sum --check --strict
+          mv "$model.part" "$model"
+        fi
+        echo "$checksum  $model" | sha256sum --check --strict
+        cp "$model" MACE-OFF23_small.model
     - name: Test model extraction
       run: |
         source .venv/bin/activate
         # check compact universal conversion and its default filename
-        wget https://github.com/ACEsuit/mace-off/raw/refs/heads/main/mace_off23/MACE-OFF23_small.model
         symmetrix_extract_mace --model MACE-OFF23_small.model
         python3 -c "from symmetrix import Symmetrix; calc = Symmetrix('MACE-OFF23_small-universal.json')"
-        # compare legacy pair splines from chemical symbols with compact output
-        symmetrix_extract_mace --model MACE-OFF23_small.model --chemical-symbols H O --radial-format pair-splines -o extract_test.json
+        # Compare a chemical-symbol subset export with the universal compact export.
+        symmetrix_extract_mace --model MACE-OFF23_small.model --chemical-symbols H O -o extract_test.json
         python3 - <<'PY'
         import numpy as np
         from ase import Atoms
@@ -273,22 +424,22 @@ jobs:
             ("float64", 1e-10, 1e-9),
             ("float32", 1e-4, 1e-4),
         ):
-            compact_atoms = atoms.copy()
-            legacy_atoms = atoms.copy()
-            compact_atoms.calc = Symmetrix(
-                "MACE-OFF23_small-universal.json", use_kokkos=True, dtype=dtype,
+            universal_atoms = atoms.copy()
+            subset_atoms = atoms.copy()
+            universal_atoms.calc = Symmetrix(
+                "MACE-OFF23_small-universal.json", dtype=dtype, streamed_edges="direct",
             )
-            legacy_atoms.calc = Symmetrix(
-                "extract_test.json", use_kokkos=True, dtype=dtype,
+            subset_atoms.calc = Symmetrix(
+                "extract_test.json", dtype=dtype, streamed_edges="direct",
             )
             assert np.allclose(
-                compact_atoms.get_potential_energy(),
-                legacy_atoms.get_potential_energy(),
+                universal_atoms.get_potential_energy(),
+                subset_atoms.get_potential_energy(),
                 atol=energy_tolerance,
             )
             assert np.allclose(
-                compact_atoms.get_forces(),
-                legacy_atoms.get_forces(),
+                universal_atoms.get_forces(),
+                subset_atoms.get_forces(),
                 atol=force_tolerance,
             )
         PY

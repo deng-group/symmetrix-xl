@@ -41,6 +41,12 @@ def cmake_definitions(
         "SYMMETRIX_DISTRIBUTION_NAME": identity.distribution,
         "SYMMETRIX_BACKEND_SELECTOR": identity.backend,
         "SYMMETRIX_BACKEND_ARCHITECTURE": identity.architecture,
+        "SYMMETRIX_PARTICLE_MESH": manifest.particle_mesh_policy.upper(),
+        "SYMMETRIX_CUFFT_LINKAGE": manifest.cufft_linkage,
+        "SYMMETRIX_PREBUILT_OPERATOR_ARTIFACTS": (manifest.prebuilt_operator_artifacts),
+        # Reset a development configure that reused this fingerprinted cache;
+        # package installs and wheels must never inherit the runtime-only path.
+        "SYMMETRIX_ENABLE_DEVELOPMENT_RUNTIME_COMPONENT": "OFF",
     }
     if source_provenance is not None:
         definitions["SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256"] = str(
@@ -49,6 +55,12 @@ def cmake_definitions(
         definitions["SYMMETRIX_BUILD_NATIVE_SOURCE_CONTENT_SHA256"] = str(
             source_provenance["native_content_sha256"]
         )
+        if revision := str(source_provenance.get("revision", "")):
+            definitions["SYMMETRIX_BUILD_SOURCE_COMMIT"] = revision
+        if source_provenance.get("dirty") is not None:
+            definitions["SYMMETRIX_BUILD_SOURCE_DIRTY"] = str(
+                int(bool(source_provenance["dirty"]))
+            )
     backend = manifest.backend
     if backend == "cpu":
         definitions.update(
@@ -109,6 +121,9 @@ def cmake_definitions(
             {
                 "CMAKE_CXX_COMPILER": manifest.toolchain.cxx,
                 "CMAKE_CUDA_HOST_COMPILER": manifest.toolchain.host_cxx,
+                "SYMMETRIX_DEVICE_COMPILER_TARGET": (
+                    manifest.architecture.compiler_target
+                ),
                 "SYMMETRIX_DEVICE_BACKEND": "CUDA",
                 "Kokkos_ENABLE_CUDA": "ON",
                 "Kokkos_ENABLE_HIP": "OFF",
@@ -132,6 +147,7 @@ def cmake_definitions(
         definitions.update(
             {
                 "CMAKE_CXX_COMPILER": manifest.toolchain.cxx,
+                "SYMMETRIX_DEVICE_COMPILER_TARGET": target,
                 "CMAKE_PREFIX_PATH": manifest.toolchain.toolkit_root,
                 "CMAKE_BUILD_RPATH": runtime_path,
                 "CMAKE_INSTALL_RPATH": runtime_path,
@@ -146,7 +162,9 @@ def cmake_definitions(
                 "Kokkos_IMPL_AMDGPU_LINK": f"--offload-arch={target}",
                 "SYMMETRIX_HOST_ARCH": "none",
                 "SYMMETRIX_SPHERICART_CUDA": "OFF",
+                "SYMMETRIX_SPHERICART_HIP": "ON",
                 "SPHERICART_ENABLE_CUDA": "OFF",
+                "SPHERICART_ENABLE_HIP": "ON",
                 "SPHERICART_OPENMP": "OFF",
                 "SYMMETRIX_HIP_BLAS": "AUTO",
             }
@@ -237,6 +255,28 @@ def default_build_directory(repo_root: Path, manifest: TargetManifest) -> Path:
     return repo_root / "symmetrix" / f"build-{manifest.fingerprint}"
 
 
+STAGE_PREPARE_EXECUTABLE_NAME = "symmetrix-stage-bundle-prepare"
+
+
+def stage_prepare_executable(build_directory: str | Path) -> Path | None:
+    """The standalone stage prebuild tool produced by one native build.
+
+    The tool is a build-tree artifact and is never a CMake configure/build
+    dependency. Release packaging may run it only after that build completed.
+    """
+
+    root = Path(build_directory)
+    direct = root / "libsymmetrix" / STAGE_PREPARE_EXECUTABLE_NAME
+    if direct.is_file() and os.access(direct, os.X_OK):
+        return direct
+    matches = sorted(
+        path
+        for path in root.rglob(STAGE_PREPARE_EXECUTABLE_NAME)
+        if path.is_file() and os.access(path, os.X_OK)
+    )
+    return matches[0] if matches else None
+
+
 def prepare_build_directory(build_directory: Path, manifest: TargetManifest) -> Path:
     build_directory = build_directory.resolve()
     manifest_path = build_directory / "symmetrix-target.json"
@@ -296,6 +336,7 @@ def _backend_dependencies(identity: PackageIdentity, version: str) -> list[str]:
                 "nvidia-cuda-runtime-cu12>=12,<13",
                 "nvidia-cuda-nvrtc-cu12>=12,<13",
                 "nvidia-cublas-cu12>=12,<13",
+                "nvidia-cufft-cu12>=11.4,<12",
             )
         )
     elif identity.toolkit == "cuda13":
@@ -304,6 +345,7 @@ def _backend_dependencies(identity: PackageIdentity, version: str) -> list[str]:
                 "nvidia-cuda-runtime>=13,<14",
                 "nvidia-cuda-nvrtc>=13,<14",
                 "nvidia-cublas>=13,<14",
+                "nvidia-cufft>=12,<13",
             )
         )
     return dependencies
@@ -337,6 +379,7 @@ def prepare_backend_project(
         "toolkit": identity.toolkit,
         "compiler": manifest.toolchain.cxx_version,
         "target_manifest_fingerprint": manifest.fingerprint,
+        "cufft_linkage": manifest.cufft_linkage if manifest.backend == "cuda" else "",
     }
     if source_provenance is not None:
         descriptor["source_commit"] = str(source_provenance.get("revision", ""))
@@ -408,6 +451,7 @@ def python_build_invocation(
         build_directory, source_project, manifest, source_provenance
     )
     definitions = cmake_definitions(manifest, source_provenance=source_provenance)
+    definitions["SYMMETRIX_FRONTEND_VERSION"] = _frontend_version(source_project)
     if operation == "wheel":
         definitions["SYMMETRIX_REDACT_BUILD_PATHS"] = "ON"
 

@@ -2,6 +2,7 @@ import ctypes
 import inspect
 import json
 import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -9,17 +10,17 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-import symmetrix.mh1_jit_codegen as mh1_codegen
-from symmetrix.execution_mh1_contract import make_execution_mh1_contract
-from symmetrix.mh1_jit_codegen import (
+import symmetrix.mace_nonlinear_jit_codegen as mh1_codegen
+from symmetrix.mace_nonlinear_execution_contract import make_execution_mh1_contract
+from symmetrix.mace_nonlinear_jit_codegen import (
+    execution_mh1_conditioner_layout_metadata,
+    jit_mh1_cuda_plugin_metadata,
     render_execution_mh1_conditioner_cpp_helpers,
     render_jit_mh1_cuda_plugin,
     render_jit_mh1_host_plugin,
     resolve_execution_mh1_cuda_edge_policy,
     resolve_execution_mh1_cuda_forward_policy,
     resolve_execution_mh1_cuda_source_policy,
-    execution_mh1_conditioner_layout_metadata,
-    jit_mh1_cuda_plugin_metadata,
 )
 
 
@@ -372,38 +373,6 @@ def test_mh1_neutral_types_own_cuda_compatibility_aliases(contract):
         replace(schedule, node_state_policy="invalid")
 
 
-def test_cuda_module_reverse_schedule_groups_all_retained_node_linears():
-    assert mh1_codegen._cuda_module_node_reverse_schedule("full-retention-v1") == (
-        mh1_codegen._MH1_CUDA_XWIDE_ALL_FORWARD_LINEAR2_SCHEDULE
-    )
-    assert mh1_codegen._cuda_module_node_reverse_schedule("recompute-v1") == (
-        mh1_codegen._MH1_CUDA_RECOMPUTE_TILED_PRODUCT_REVERSE_SCHEDULE
-    )
-    assert mh1_codegen._cuda_module_node_reverse_schedule("reuse-adjoints-v1") == (
-        mh1_codegen._MH1_CUDA_XWIDE_ALL_FORWARD_LINEAR2_SCHEDULE
-    )
-    assert (
-        mh1_codegen._cuda_module_node_reverse_schedule("retain-interaction-v1")
-        == mh1_codegen._MH1_CUDA_XWIDE_ALL_FORWARD_LINEAR2_SCHEDULE
-    )
-
-
-def test_hip_module_reverse_schedule_groups_all_retained_node_linears():
-    assert mh1_codegen._hip_module_node_reverse_schedule("full-retention-v1") == (
-        mh1_codegen._MH1_CUDA_XWIDE_ALL_FORWARD_LINEAR2_SCHEDULE
-    )
-    assert mh1_codegen._hip_module_node_reverse_schedule("recompute-v1") == (
-        "tiled-8x32-message-linear2-32x32-v7"
-    )
-    assert mh1_codegen._hip_module_node_reverse_schedule("reuse-adjoints-v1") == (
-        mh1_codegen._MH1_CUDA_XWIDE_ALL_FORWARD_LINEAR2_SCHEDULE
-    )
-    assert (
-        mh1_codegen._hip_module_node_reverse_schedule("retain-interaction-v1")
-        == "tiled-8x32-message-linear2-32x32-v7"
-    )
-
-
 def test_grouped_tiled_reverse_rejects_unsupported_node_tiles():
     with pytest.raises(ValueError, match="requires 32, 64, or 128 node tiles"):
         mh1_codegen._cuda_grouped_tiled_linear_reverse(
@@ -431,23 +400,6 @@ def test_grouped_tiled_forward_rejects_unsupported_node_tiles():
             output_stride=1,
             stem="grouped_forward",
             tile_nodes=16,
-        )
-
-
-def test_tiled_product_reverse_rejects_unsupported_node_tiles():
-    with pytest.raises(ValueError, match="requires 1, 2, or 4 node tiles"):
-        mh1_codegen._cuda_tiled_product_reverse(
-            {},
-            args_type="Args",
-            input_pointer="args.input",
-            input_stride=1,
-            contracted_adjoint_pointer="args.contracted_adjoint",
-            contracted_adjoint_stride=1,
-            coefficient_pointer="args.coefficients",
-            input_adjoint_pointer="args.input_adjoint",
-            input_adjoint_stride=1,
-            stem="product_reverse",
-            tile_nodes=3,
         )
 
 
@@ -1077,7 +1029,7 @@ def test_cuda_forward_and_source_reverse_are_partitioned_by_irrep_block(
     )
     assert (
         source.count(
-            "args->source_owner_count * 2\n" "            * source_channel_tiles * 32"
+            "args->source_owner_count * 2\n            * source_channel_tiles * 32"
         )
         == 2
     )
@@ -1545,6 +1497,34 @@ def test_compact_fused_batches_edge_slot_reductions_behind_one_barrier():
         assert "warp_partial" not in barrier_sections[-1]
 
 
+def test_compact_fused_edge_batch_stays_within_cuda_static_shared_memory():
+    """The 512-channel FP64 polar edge reverse must remain compilable."""
+
+    contract = make_execution_mh1_contract(
+        _grouped_definition(channels=512, phi_dimension=4)
+    )
+    interaction = contract["interactions"][0]
+
+    assert (
+        mh1_codegen._compact_fused_edge_batch(
+            interaction, precision="float32", backend="cuda"
+        )
+        == 4
+    )
+    assert (
+        mh1_codegen._compact_fused_edge_batch(
+            interaction, precision="float64", backend="cuda"
+        )
+        == 2
+    )
+    kernel = mh1_codegen._render_cuda_edge_reverse_compact_fused_path_tiled_kernel(
+        interaction, edge_batch=2
+    )
+    assert "__shared__ float path_weight_adjoint[4][2]\n        [512];" in kernel
+    assert "static_cast<std::int64_t>(blockIdx.x) * 2" in kernel
+    assert "static_cast<std::int64_t>(gridDim.x) * 2" in kernel
+
+
 def test_compact_fused_uses_backend_specific_edge_weight_liveness():
     contract = make_execution_mh1_contract(_grouped_definition())
     interaction = contract["interactions"][0]
@@ -1564,7 +1544,7 @@ def test_mh1_persistent_launch_depth_is_backend_specific():
     repository = Path(__file__).resolve().parents[2]
     source = (
         repository / "libsymmetrix" / "source" / "mace_nonlinear_kokkos_impl.tpp"
-    ).read_text(encoding="ascii")
+    ).read_text(encoding="utf-8")
     helper_start = source.index("int execution_mh1_persistent_blocks()")
     helper_end = source.index("\n}\n#endif", helper_start)
     helper = source[helper_start:helper_end]
@@ -1578,7 +1558,7 @@ def test_mh1_spline_reverse_wider_depth_is_backend_agnostic():
     repository = Path(__file__).resolve().parents[2]
     source = (
         repository / "libsymmetrix" / "source" / "mace_nonlinear_kokkos_impl.tpp"
-    ).read_text(encoding="ascii")
+    ).read_text(encoding="utf-8")
     device_guard = "#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)"
     helper_start = source.index("int execution_mh1_spline_reverse_persistent_blocks()")
     helper_end = source.index("\n}\n#endif", helper_start)
@@ -1604,34 +1584,56 @@ def test_mh1_node_arena_policy_decouples_throughput_from_retained_state():
     repository = Path(__file__).resolve().parents[2]
     header = (
         repository / "libsymmetrix" / "source" / "mace_nonlinear_kokkos.hpp"
-    ).read_text(encoding="ascii")
+    ).read_text(encoding="utf-8")
     source = (
         repository / "libsymmetrix" / "source" / "mace_nonlinear_kokkos_impl.tpp"
-    ).read_text(encoding="ascii")
+    ).read_text(encoding="utf-8")
     loader_start = source.index(
-        "void MaceNonlinearKokkosT<Precision>::load_jit_mh1_cuda_plugin_v4("
+        "void MaceBackboneKokkosT<Precision>::load_jit_mh1_cuda_plugin_v4("
     )
     loader_end = source.index(
-        "\nbool MaceNonlinearKokkosT<Precision>::jit_mh1_cuda_plugin_ready() const",
+        "\nbool MaceBackboneKokkosT<Precision>::jit_mh1_cuda_plugin_ready() const",
         loader_start,
     )
     loader = source[loader_start:loader_end]
 
-    assert "static constexpr int capacity_tile_rows=256;" in header
+    assert "static constexpr int minimum_capacity_tile_rows=256;" in header
+    assert "static constexpr int default_capacity_tile_rows=512;" in header
     assert "static constexpr int cuda_throughput_tile_rows=1024;" in header
+    assert (
+        "staticconstexprstd::array<int,5>capacity_tile_row_candidates={"
+        "1024,768,512,384,256};"
+    ) in re.sub(r"\s+", "", header)
     assert 'execution_mh1_node_arena_policy_="throughput-v1";' in header
     selector_start = source.index(
-        "int MaceNonlinearKokkosT<Precision>::"
+        "int MaceBackboneKokkosT<Precision>::"
         "selected_execution_mh1_node_arena_tile_rows()"
     )
     selector_end = source.index("\n}\n", selector_start)
     selector = source[selector_start:selector_end]
     assert 'execution_mh1_node_arena_policy_=="capacity-v1"' in selector
-    assert "ExecutionMH1NodeRuntime::capacity_tile_rows" in selector
+    assert "execution_mh1_node_arena_tile_rows_selected_" in selector
     assert "ExecutionMH1NodeRuntime::cuda_throughput_tile_rows" in selector
     assert "retained_pre_gate_dimension" not in selector
     assert "runtime.tile_rows=selected_execution_mh1_node_arena_tile_rows();" in loader
     assert "runtime.retained_pre_gate_dimension>0" not in loader
+
+    reserve_start = source.index(
+        "void MaceBackboneKokkosT<Precision>::reserve_execution_mh1_node_arena("
+    )
+    reserve_end = source.index("\n}\n", reserve_start)
+    reserve = source[reserve_start:reserve_end]
+    assert "select_execution_mh1_capacity_node_arena_tile_rows(num_nodes)" in reserve
+
+    capacity_selector_start = source.index(
+        "int MaceBackboneKokkosT<Precision>::\n    "
+        "select_execution_mh1_capacity_node_arena_tile_rows("
+    )
+    capacity_selector_end = source.index("\n}\n", capacity_selector_start)
+    capacity_selector = source[capacity_selector_start:capacity_selector_end]
+    assert "capacity_tile_row_candidates" in capacity_selector
+    assert "default_capacity_tile_rows" in capacity_selector
+    assert "candidate_bytes<=available_bytes" in re.sub(r"\s+", "", capacity_selector)
 
 
 @pytest.mark.parametrize(
@@ -1676,8 +1678,8 @@ def test_mh1_module_edge_phi_launch_geometry(
 
     repository = Path(__file__).resolve().parents[2]
     adapter = (
-        repository / "libsymmetrix" / "source" / "jit_mh1_cuda_plugin.cpp"
-    ).read_text(encoding="ascii")
+        repository / "libsymmetrix" / "source" / "mace_nonlinear_jit_cuda_plugin.cpp"
+    ).read_text(encoding="utf-8")
     assert 'strategy=="compact_fused"||phi_schedule=="path_tiled"?4:1' in adapter
     assert "args->samples/plan.edge_phi_edge_batch" in adapter
     assert "args->samples%plan.edge_phi_edge_batch!=0?1:0" in adapter

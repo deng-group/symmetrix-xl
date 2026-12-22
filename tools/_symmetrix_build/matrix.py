@@ -108,9 +108,12 @@ def _child_arguments(
     build_root: Path | None,
     jobs: int | None,
     accelerator_blas_root: Path | None,
+    prebuilt_operator_artifacts: str | None,
     openblas_root: Path | None,
 ) -> list[str]:
     arguments = ["--backend", spec.backend]
+    if spec.backend == "cuda":
+        arguments.extend(("--cufft-linkage", "runtime"))
     if spec.backend == "cpu":
         arguments.extend(("--cpu-target", spec.target))
     else:
@@ -125,6 +128,8 @@ def _child_arguments(
         arguments.extend(("--jobs", str(jobs)))
     if spec.backend in {"cuda", "hip"} and accelerator_blas_root is not None:
         arguments.extend(("--accelerator-blas-root", os.fspath(accelerator_blas_root)))
+    if prebuilt_operator_artifacts is not None:
+        arguments.extend(("--prebuilt-operator-artifacts", prebuilt_operator_artifacts))
     if spec.backend == "cpu" and openblas_root is not None:
         arguments.extend(("--openblas-root", os.fspath(openblas_root)))
     return arguments
@@ -140,6 +145,7 @@ def child_commands(
     build_root: Path | None = None,
     jobs: int | None = None,
     accelerator_blas_root: Path | None = None,
+    prebuilt_operator_artifacts: str | None = None,
     openblas_root: Path | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     detect_arguments = _child_arguments(
@@ -149,6 +155,7 @@ def child_commands(
         None,
         None,
         accelerator_blas_root,
+        prebuilt_operator_artifacts,
         openblas_root,
     )
     wheel_arguments = _child_arguments(
@@ -158,6 +165,7 @@ def child_commands(
         build_root,
         jobs,
         accelerator_blas_root,
+        prebuilt_operator_artifacts,
         openblas_root,
     )
     detect_command = (
@@ -259,6 +267,7 @@ def run_wheel_matrix(
     rocm_root: Path | None = None,
     jobs: int | None = None,
     accelerator_blas_root: Path | None = None,
+    prebuilt_operator_artifacts: str | None = None,
     openblas_root: Path | None = None,
     dry_run: bool = False,
 ) -> int:
@@ -280,6 +289,7 @@ def run_wheel_matrix(
                 build_root=build_root,
                 jobs=jobs,
                 accelerator_blas_root=accelerator_blas_root,
+                prebuilt_operator_artifacts=prebuilt_operator_artifacts,
                 openblas_root=openblas_root,
             )
             plan.append(
@@ -310,6 +320,7 @@ def run_wheel_matrix(
             build_root=build_root,
             jobs=jobs,
             accelerator_blas_root=accelerator_blas_root,
+            prebuilt_operator_artifacts=prebuilt_operator_artifacts,
             openblas_root=openblas_root,
         )
         result = runner.run(detect_command)
@@ -357,6 +368,9 @@ def run_wheel_matrix(
                 "architecture": identity.architecture,
                 "toolkit": identity.toolkit,
                 "kokkos_trait": manifest.architecture.kokkos_trait,
+                "cufft_linkage": manifest.cufft_linkage
+                if spec.backend == "cuda"
+                else "",
                 "python_abi": manifest.python_abi,
                 "wheel": {
                     "filename": wheel_path.name,

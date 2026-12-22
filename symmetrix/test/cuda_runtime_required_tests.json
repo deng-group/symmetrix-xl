@@ -5,7 +5,11 @@
     "cuda_environment"
   ],
   "required_nodes": [
-    "test/test_cuda_runtime.py::test_cuda_r1_nvrtc_module_matches_generic",
-    "test/test_mh1.py::test_mh1_generated_cuda_handles_nondivisible_second_subgroup_iteration"
+    "test/test_cuda_runtime.py::test_cuda_r1_generated_module_matches_generic",
+    "test/test_mh1.py::test_mh1_generated_cuda_handles_nondivisible_second_subgroup_iteration",
+    "test/test_dispersion_device.py::test_cuda_dispersion_device_graph_reuse[d2]",
+    "test/test_dispersion_device.py::test_cuda_dispersion_device_graph_reuse[d3]",
+    "test/test_dispersion_device.py::test_cuda_dispersion_precision_parity[d2]",
+    "test/test_dispersion_device.py::test_cuda_dispersion_precision_parity[d3]"
   ]
 }

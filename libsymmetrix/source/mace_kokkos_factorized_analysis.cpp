@@ -121,8 +121,7 @@ void MACEKokkos<Precision>::validate_factorized_operator_benchmark(
         throw std::invalid_argument(
             "Execution R1 operator benchmark evaluation state is stale; "
             "prepare it again after a successful prepared evaluation.");
-    if (!use_factorized_direct_jit_forward()
-        || !use_factorized_direct_jit_reverse())
+    if (!use_factorized_direct_inference())
         throw std::logic_error(
             "Execution R1 operator benchmark requires the admitted generated "
             "fixed-weight forward and coordinate reverse executors.");
@@ -137,7 +136,7 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_operator_benchmark(
     if constexpr (!std::is_same_v<Precision,float>)
         throw std::logic_error(
             "Execution R1 operator benchmark requires float32 model execution.");
-    if (!mace_uses_direct_execution(streamed_edges))
+    if (!uses_direct_execution(streamed_edges))
         throw std::logic_error(
             "Execution R1 operator benchmark requires streamed_edges='direct'.");
     if (graph_generation == 0
@@ -150,8 +149,7 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_operator_benchmark(
         throw std::logic_error(
             "Execution R1 operator benchmark requires a successfully completed "
             "prepared evaluation for the current graph.");
-    if (!use_factorized_direct_jit_forward()
-        || !use_factorized_direct_jit_reverse())
+    if (!use_factorized_direct_inference())
         throw std::logic_error(
             "Execution R1 operator benchmark requires the admitted generated "
             "fixed-weight forward and coordinate reverse executors.");
@@ -507,9 +505,9 @@ void MACEKokkos<Precision>::compute_execution_density_parameter_gradients(
 
     const int active_count = num_active_types;
     const int pair_count = active_count*(active_count+1)/2;
-    const int spline_nodes = compact_radial_model->num_spline_points();
+    const int spline_nodes = compact_radial_model->num_spline_points(network);
     const int intervals = spline_nodes-1;
-    const double h = compact_radial_model->spline_h();
+    const double h = compact_radial_model->spline_h(network);
     const double x0 = compact_radial_model->spline_min();
     const double cutoff = r_cut;
     const std::size_t coefficient_elements =
@@ -598,7 +596,7 @@ void MACEKokkos<Precision>::compute_execution_density_parameter_gradients(
                 active_types[active_i], active_types[active_j]);
     const auto nodal_adjoints =
         compact_radial_model->transpose_spline_coefficients(
-            coefficient_adjoints, pair_count, 1);
+            network, coefficient_adjoints, pair_count, 1);
     const auto network_gradients =
         compact_radial_model->backpropagate_network_nodal_values(
             network, pair_types, nodal_adjoints, false);
@@ -630,9 +628,9 @@ void MACEKokkos<Precision>::compute_standard_r0_parameter_gradients(
     const int functions = (l_max+1)*channels;
     const int active_count = num_active_types;
     const int pair_count = active_count*(active_count+1)/2;
-    const int spline_nodes = compact_radial_model->num_spline_points();
+    const int spline_nodes = compact_radial_model->num_spline_points("R0");
     const int intervals = spline_nodes-1;
-    const double h = compact_radial_model->spline_h();
+    const double h = compact_radial_model->spline_h("R0");
     const double x0 = compact_radial_model->spline_min();
     const double cutoff = r_cut;
     const std::size_t coefficient_elements =
@@ -909,7 +907,7 @@ void MACEKokkos<Precision>::compute_standard_r0_parameter_gradients(
 
     const auto nodal_adjoints =
         compact_radial_model->transpose_spline_coefficients(
-            coefficient_adjoints, pair_count, functions);
+            "R0", coefficient_adjoints, pair_count, functions);
     const auto network_gradients =
         compact_radial_model->backpropagate_network_nodal_values(
             "R0", pair_types, nodal_adjoints, false);
@@ -943,9 +941,9 @@ void MACEKokkos<Precision>::compute_factorized_parameter_gradients(
     const int embedding = factorized_embedding_width;
     const int active_count = num_active_types;
     const int pair_count = active_count*(active_count+1)/2;
-    const int spline_nodes = compact_radial_model->num_spline_points();
+    const int spline_nodes = compact_radial_model->num_spline_points("R1");
     const int intervals = spline_nodes-1;
-    const double h = compact_radial_model->spline_h();
+    const double h = compact_radial_model->spline_h("R1");
     const double x0 = compact_radial_model->spline_min();
     const double cutoff = r_cut;
     const auto R1_weight_shapes =
@@ -1422,7 +1420,7 @@ void MACEKokkos<Precision>::compute_factorized_parameter_gradients(
 
     const auto nodal_adjoints =
         compact_radial_model->transpose_spline_coefficients(
-            coefficient_adjoints, pair_count, embedding);
+            "R1", coefficient_adjoints, pair_count, embedding);
     const auto network_gradients =
         compact_radial_model->backpropagate_network_nodal_values(
             "R1", pair_types, nodal_adjoints, true,

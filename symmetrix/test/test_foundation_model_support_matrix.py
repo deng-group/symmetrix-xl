@@ -46,6 +46,31 @@ def test_manifest_covers_release_matrix_and_classifies_chemistry(matrix):
     assert "STO40" not in off["chemistry"]
 
 
+def test_generic_mace_worker_tolerances_are_declared_and_enforced(matrix):
+    manifest = matrix.load_manifest(MANIFEST)
+    assert manifest["tolerances"] == {
+        "float32": {
+            "energy_abs_eV_per_atom": 5.0e-4,
+            "forces_max_abs_eV_per_A": 5.0e-3,
+            "stress_max_abs_eV_per_A3": 8.0e-3,
+        },
+        "float64": {
+            "energy_abs_eV_per_atom": 1.0e-9,
+            "forces_max_abs_eV_per_A": 1.0e-8,
+            "stress_max_abs_eV_per_A3": 1.0e-9,
+        },
+    }
+    errors = {
+        "energy_abs_eV_per_atom": 0.0,
+        "forces_max_abs_eV_per_A": 1.0e-3,
+        "stress_max_abs_eV_per_A3": 0.0,
+    }
+    assert matrix.parity_failures(errors, manifest["tolerances"]["float32"]) == []
+    assert matrix.parity_failures(errors, manifest["tolerances"]["float64"]) == [
+        "forces_max_abs_eV_per_A"
+    ]
+
+
 def test_requested_structures_are_deterministic_and_have_expected_size(matrix):
     manifest = matrix.load_manifest(MANIFEST)
     for name, expected in (("C64", 64), ("STO40", 40), ("H2O", 3)):
@@ -119,6 +144,116 @@ def test_matrix_adds_only_the_declared_capacity_probe(matrix):
         probe["backend"] for probe in probes if probe["model"] == "mace-off23-large"
     }
     assert off23_backends == {"cpu", "cuda", "hip"}
+
+
+def _write_manifest_copy(tmp_path, mutate):
+    manifest = json.loads(MANIFEST.read_text())
+    mutate(manifest)
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    return path
+
+
+# Values cite the captured molecule fixture (symmetrix/test/data/polar/
+# mol5_manifest.json): n_k 62 over 5 atoms means 8 * 62 * 5 fp32 table bytes.
+VALID_LONG_RANGE_BLOCK = {
+    "n_k": 62,
+    "table_bytes": 2480,
+    "correction_mode": "makov-payne-dabo",
+    "rebuild_on_cell_change": True,
+}
+
+
+def test_long_range_vocabulary_is_declared_and_optional_for_probes(matrix):
+    manifest = matrix.load_manifest(MANIFEST)
+    vocabulary = manifest["long_range_capacity"]
+    assert vocabulary["version"] == matrix.LONG_RANGE_CAPACITY_VERSION
+    assert set(vocabulary["correction_modes"]) == set(
+        matrix.LONG_RANGE_CORRECTION_MODES
+    )
+    assert set(vocabulary["probe_fields"]) == {
+        "n_k",
+        "table_bytes",
+        "correction_mode",
+        "rebuild_on_cell_change",
+    }
+    # The vocabulary is additive: shipped probes carry no long-range block.
+    assert all("long_range" not in probe for probe in manifest["capacity_probes"])
+
+
+def test_probe_long_range_block_parses_and_survives_without_vocabulary(
+    matrix, tmp_path
+):
+    def attach(manifest):
+        manifest["capacity_probes"][0]["long_range"] = dict(VALID_LONG_RANGE_BLOCK)
+
+    loaded = matrix.load_manifest(_write_manifest_copy(tmp_path, attach))
+    assert loaded["capacity_probes"][0]["long_range"] == VALID_LONG_RANGE_BLOCK
+
+    def drop_vocabulary(manifest):
+        del manifest["long_range_capacity"]
+        attach(manifest)
+
+    # Old manifests without the vocabulary section still accept probe blocks.
+    loaded = matrix.load_manifest(_write_manifest_copy(tmp_path, drop_vocabulary))
+    assert loaded["capacity_probes"][0]["long_range"] == VALID_LONG_RANGE_BLOCK
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "fragment"),
+    [
+        ("n_k", 0, "long-range n_k"),
+        ("n_k", -3, "long-range n_k"),
+        ("n_k", 61.5, "long-range n_k"),
+        ("n_k", True, "long-range n_k"),
+        ("n_k", None, "long-range n_k"),
+        ("table_bytes", -8, "long-range table_bytes"),
+        ("table_bytes", 2480.0, "long-range table_bytes"),
+        ("table_bytes", True, "long-range table_bytes"),
+        ("correction_mode", "ewald", "long-range correction mode"),
+        ("correction_mode", None, "long-range correction mode"),
+        ("rebuild_on_cell_change", "yes", "long-range rebuild trigger"),
+        ("rebuild_on_cell_change", 1, "long-range rebuild trigger"),
+    ],
+)
+def test_probe_long_range_fields_are_type_checked(
+    matrix, tmp_path, field, value, fragment
+):
+    def attach(manifest):
+        block = dict(VALID_LONG_RANGE_BLOCK)
+        block[field] = value
+        manifest["capacity_probes"][0]["long_range"] = block
+
+    with pytest.raises(ValueError, match=fragment):
+        matrix.load_manifest(_write_manifest_copy(tmp_path, attach))
+
+
+def test_probe_long_range_block_requires_every_field(matrix, tmp_path):
+    for field in VALID_LONG_RANGE_BLOCK:
+
+        def attach(manifest, field=field):
+            manifest["capacity_probes"][0]["long_range"] = {
+                key: value
+                for key, value in VALID_LONG_RANGE_BLOCK.items()
+                if key != field
+            }
+
+        with pytest.raises(ValueError, match="long-range"):
+            matrix.load_manifest(_write_manifest_copy(tmp_path, attach))
+
+
+def test_long_range_vocabulary_version_and_modes_are_enforced(matrix, tmp_path):
+    def bump_version(manifest):
+        manifest["long_range_capacity"]["version"] += 1
+
+    with pytest.raises(ValueError, match="long-range capacity vocabulary"):
+        matrix.load_manifest(_write_manifest_copy(tmp_path, bump_version))
+
+    def extend_modes(manifest):
+        manifest["long_range_capacity"]["correction_modes"]["ewald3d"] = "extra"
+
+    with pytest.raises(ValueError, match="disagree"):
+        matrix.load_manifest(_write_manifest_copy(tmp_path, extend_modes))
 
 
 def test_resume_keys_can_retry_only_failures(matrix, tmp_path):
@@ -202,7 +337,12 @@ def test_direct_identity_requires_generated_execution_and_zero_fallback(matrix):
         factorized_jit_reverse_launch_count=2,
         factorized_selected_direct_forward_executor="jit_all",
         factorized_selected_direct_reverse_executor="jit",
-        r0_implementation="device_module",
+        r0_implementation="generated",
+        _r0_loader_implementation="host_plugin",
+        r0_backend="host",
+        r0_artifact_origin="runtime",
+        r0_schedule="host-owner",
+        r0_profile="owner-batched",
         r0_module_id="r0-artifact",
         m0_implementation="host_plugin",
         m0_module_id="m0-artifact",
@@ -220,6 +360,10 @@ def test_direct_identity_requires_generated_execution_and_zero_fallback(matrix):
     )
     evaluator.factorized_fallback_evaluation_count = 0
     evaluator.r0_implementation = "generic"
+    evaluator._r0_loader_implementation = "generic"
+    evaluator.r0_artifact_origin = None
+    evaluator.r0_schedule = "generic"
+    evaluator.r0_profile = "generic"
     evaluator.r0_module_id = ""
     assert matrix.direct_identity(calculator, "cpu", "speed")["gate_failures"] == []
     assert any(
@@ -228,6 +372,77 @@ def test_direct_identity_requires_generated_execution_and_zero_fallback(matrix):
             "gate_failures"
         ]
     )
+
+
+@pytest.mark.parametrize("retained_loader", ("builtin", "host_plugin", "device_module"))
+def test_direct_identity_accepts_generic_dispatch_with_retained_r0_loader(
+    matrix, retained_loader
+):
+    evaluator = SimpleNamespace(
+        streamed_edges_mode="direct",
+        factorized_jit_ready=True,
+        factorized_fallback_evaluation_count=0,
+        factorized_jit_forward_launch_count=1,
+        factorized_jit_reverse_launch_count=2,
+        factorized_selected_direct_forward_executor="jit_all",
+        factorized_selected_direct_reverse_executor="jit",
+        r0_implementation="generic",
+        _r0_loader_implementation=retained_loader,
+        r0_backend="host" if retained_loader != "device_module" else "cuda",
+        r0_artifact_origin=None,
+        r0_schedule="generic",
+        r0_profile="generic",
+        r0_module_id="",
+        m0_implementation="host_plugin",
+        m0_module_id="m0-artifact",
+        m1_recompute_tile_channels=16,
+    )
+    calculator = SimpleNamespace(
+        evaluator=evaluator, jit_status="built", jit_artifact_id="artifact"
+    )
+    backend = "cuda" if retained_loader == "device_module" else "cpu"
+
+    assert matrix.direct_identity(calculator, backend)["gate_failures"] == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("r0_backend", "cuda"),
+        ("r0_artifact_origin", None),
+        ("r0_schedule", "receiver-edge16"),
+        ("r0_profile", "persistent-4"),
+        ("r0_module_id", ""),
+        ("r0_implementation", "generic"),
+        ("_r0_loader_implementation", "device_module"),
+    ),
+)
+def test_direct_identity_rejects_inconsistent_r0_evidence(matrix, field, value):
+    evaluator = SimpleNamespace(
+        streamed_edges_mode="direct",
+        factorized_jit_ready=True,
+        factorized_fallback_evaluation_count=0,
+        factorized_jit_forward_launch_count=1,
+        factorized_jit_reverse_launch_count=2,
+        factorized_selected_direct_forward_executor="jit_all",
+        factorized_selected_direct_reverse_executor="jit",
+        r0_implementation="generated",
+        _r0_loader_implementation="host_plugin",
+        r0_backend="host",
+        r0_artifact_origin="runtime",
+        r0_schedule="host-owner",
+        r0_profile="owner-batched",
+        r0_module_id="r0-artifact",
+        m0_implementation="host_plugin",
+        m0_module_id="m0-artifact",
+        m1_recompute_tile_channels=16,
+    )
+    setattr(evaluator, field, value)
+    calculator = SimpleNamespace(
+        evaluator=evaluator, jit_status="built", jit_artifact_id="artifact"
+    )
+
+    assert matrix.direct_identity(calculator, "cpu")["gate_failures"]
 
 
 def test_mh1_identity_requires_all_generated_reverse_families(matrix):

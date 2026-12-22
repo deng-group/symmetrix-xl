@@ -32,13 +32,15 @@ public:
         const std::vector<double>& input,
         const std::vector<double>& first_contribution,
         const std::vector<double>& second_contribution) const;
+    // Row-major samples share one species pair's conditioning contributions.
     void evaluate_conditioned_with_directional_derivative(
         const std::vector<double>& input,
         const std::vector<double>& input_derivative,
         const std::vector<double>& first_contribution,
         const std::vector<double>& second_contribution,
         std::vector<double>& output,
-        std::vector<double>& output_derivative) const;
+        std::vector<double>& output_derivative,
+        int samples = 1) const;
     std::vector<double> evaluate_gradient(
         const std::vector<double>& input,
         const std::vector<double>& output_adjoint) const;
@@ -47,6 +49,7 @@ public:
         const std::vector<double>& first_contribution,
         const std::vector<double>& second_contribution,
         const std::vector<double>& output_adjoint) const;
+    const std::vector<double>& runtime_parameters() const;
     const std::vector<double>& evaluate_conditioned_batch(
         const std::vector<double>& input,
         int samples,
@@ -59,6 +62,7 @@ public:
         std::vector<double>& input_adjoint,
         AffineMLPBatchWorkspace& workspace) const;
 
+
 private:
     struct Layer {
         enum class Type { Linear, LayerNorm, SiLU };
@@ -70,6 +74,7 @@ private:
         std::vector<double> bias;
     };
 
+    mutable std::vector<double> runtime_parameters_cache_;
     std::vector<Layer> layers;
     std::vector<double> evaluate_impl(
         const std::vector<double>& input,

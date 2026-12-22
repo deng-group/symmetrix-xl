@@ -2,9 +2,17 @@
 
 In Symmetrix-XL, **XL** stands for **eXtreme scale, Low latency**.
 
-Symmetrix-XL provides native CPU and GPU inference for MACE and
-MACEField models. The published distribution is named `symmetrix-xl`; the
+Symmetrix-XL provides native CPU and GPU inference for standard MACE (MH-0),
+MACE-MH-1 (`MACE_Nonlinear`), MACEField, MACELES, and MACE-POLAR-1
+(`MACE_Polar`) models, along with native DFT-D2, DFT-D3, and FourierD3
+dispersion corrections. The published distribution is named `symmetrix-xl`; the
 Python import namespace and command-line interface remain `symmetrix`.
+
+Contributors should read the
+[repository guidance](https://github.com/bonan-group/symmetrix-xl/blob/main/AGENTS.md)
+and
+[package-local guidance](https://github.com/bonan-group/symmetrix-xl/blob/main/symmetrix/AGENTS.md)
+before changing the distribution, sources, or tests.
 
 The methods and benchmark protocol are described in
 [Train for Accuracy, Execute at Scale: Architecture-Preserving Inference for Equivariant Atomistic Foundation Models](https://arxiv.org/abs/2610.01036).
@@ -52,35 +60,19 @@ efficiency.
 
 ## Demonstrated speed
 
-A matched FP32 RTX 5090 qualification compared complete warmed ASE
-energy/forces/stress calls for the standard MACE-OMAT-0 medium checkpoint:
-
-| Atoms | MACE-Torch + cuEquivariance (us/atom) | Symmetrix-XL direct (us/atom) | Speedup | Sampled VRAM: MACE-Torch / Symmetrix-XL (MiB) |
-|---:|---:|---:|---:|---:|
-| 864 | 44.487 | 4.241 | 10.49x | 2,136 / 924 |
-| 4,000 | 31.011 | 3.248 | 9.55x | 7,136 / 1,386 |
-
-The MACE-Torch baseline used cuEquivariance with the exact 6.0 A graph.
-Symmetrix-XL used the same model cutoff plus a 0.5 A neighbor-list skin, giving
-an effective cutoff of 6.5 A; the graph policies are therefore not identical.
-
-Across the matched FP32 LAMMPS benchmarks reported in the paper, Symmetrix-XL
-reduces complete step time by 3.1-5.0x relative to ML-IAP + cuEquivariance on
-the tested A100 and RTX 5090 workloads. A representative RTX 5090 result uses
-5,000-atom perturbed cubic SrTiO3 with MACE-OMAT-0 medium:
-
-| Implementation | Time (us/atom/step) | Speedup vs. ML-IAP |
-|---|---:|---:|
-| MACE-Torch + cuEquivariance through LAMMPS ML-IAP | 12.813 | 1.00x |
-| Symmetrix-XL LAMMPS pair style | 2.559 | 5.01x |
-
-Each value is the median of three 20-step runs after warmup. Both deployments
-used a 6.0 A model cutoff and a 0.5 A neighbor-list skin; see the paper for the
-full benchmark protocol and graph-policy details.
+Symmetrix-XL v0.3.0 staged execution reached 2.225 million atom-steps/s on an
+RTX 5090 and 0.894 million atom-steps/s on an A100 for 40,000-atom cubic
+SrTiO₃ with MACE-OMAT-0 medium (FP32, energy/forces/stress). See the
+[project README](https://github.com/bonan-group/symmetrix-xl#demonstrated-speed)
+for full v0.2.0-vs-v0.3.0 staged benchmarks and the
+[Symmetrix-XL paper](https://arxiv.org/abs/2610.01036) for matched
+comparison-package studies.
 
 ## Installation
 
-Symmetrix-XL supports CPython 3.10 through 3.14 on Linux x86-64.
+Pre-built wheels support CPython 3.10 through 3.14 on Linux x86-64. Source
+builds also support custom CPU targets, AMD HIP, and Apple Silicon Macs
+([Apple Metal guide](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/user/metal.md)).
 
 ```bash
 python -m pip install symmetrix-xl
@@ -170,9 +162,10 @@ python tools/symmetrix_build.py install \
 ```
 
 Source builds require Python 3.10 or newer, CMake 3.27 or newer, a C++20
-compiler, a Fortran compiler, OpenBLAS or another compatible optimized BLAS,
-and a recursive checkout. CUDA builds additionally require a matching CUDA
-toolkit and `nvcc`; HIP builds require a matching ROCm toolkit and `hipcc`.
+compiler, OpenBLAS or another compatible optimized BLAS, and a recursive
+checkout. CPU builds also require a Fortran compiler. CUDA builds additionally
+require a matching CUDA toolkit and `nvcc`; HIP builds require a matching ROCm
+toolkit and `hipcc`.
 Do not reuse a build directory across CPU, CUDA, and HIP backends.
 
 The maintained build and cluster instructions are in the
@@ -182,9 +175,10 @@ and
 
 ## Model conversion
 
-Compact Symmetrix-XL JSON is the preferred deployment format. JSON evaluation does
-not require PyTorch or `mace-torch`; those packages are needed only when
-loading or converting an upstream checkpoint.
+Compact Symmetrix-XL JSON is the preferred deployment format and can be
+evaluated without PyTorch. Loading or converting an upstream checkpoint
+requires the optional MACE dependencies. Use PyTorch 2.5 through 2.15 with
+these dependencies because e3nn 0.4.4 uses TorchScript.
 
 Install the optional converter dependencies and export a checkpoint:
 
@@ -197,13 +191,13 @@ symmetrix_extract_mace \
 
 Universal compact exports are preferred. By omitting `--chemical-symbols` and
 `--atomic-numbers`, the compact export retains the checkpoint's complete
-element domain without generating per-element-pair spline tables
-(`--radial-format pair-splines`). Nonlinear MACE exports likewise retain the
-complete domain and do not support element subsets. Universal files still
-contain the checkpoint's element-indexed learned parameters. Use a subset only
-for an intentionally restricted deployment or a pair-spline file. Exports use
-format version 4 (no inverse of `linear_up`); format-1/2 JSON still loads, with
-a warning, and is converted with
+element domain without generating per-element-pair spline tables. Nonlinear
+MACE exports likewise retain the complete domain and do not support element
+subsets. Universal files still contain the checkpoint's element-indexed
+learned parameters. Use a subset only for an intentionally restricted
+deployment. Exports use format version 4 (no inverse of `linear_up`);
+format-1 JSON is rejected and must be re-exported with
+`symmetrix_extract_mace`; format-2 compact JSON is converted with
 `symmetrix_recompose_mace_json --input old.json --output new.json`.
 
 The converter retains all compatible prediction heads. Use `--head` to select
@@ -219,11 +213,6 @@ symmetrix_extract_mace \
 MACEField checkpoints must be converted before use. Passing an original
 MACEField checkpoint directly to the calculator is rejected rather than
 silently delegating evaluation to PyTorch.
-
-See the
-[model guide](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/user/models.md)
-for supported model families, multi-head models, precision, and conversion
-options.
 
 ## ASE calculator
 
@@ -254,13 +243,31 @@ Model evaluation defaults to FP32. Request FP64 explicitly when needed:
 atoms.calc = Symmetrix("srtio3-mace.json", dtype="float64")
 ```
 
+Native DFT-D2, two-body DFT-D3, and reciprocal-space FourierD3 corrections can
+be added without PyTorch or `torch-dftd`:
+
+```python
+from symmetrix import D3Correction, Symmetrix
+
+atoms.calc = Symmetrix(
+    "srtio3-mace.json",
+    corrections=[D3Correction(functional="pbe", damping="bj")],
+)
+```
+
+The correction runs through the loaded Kokkos CPU, CUDA, or HIP backend and
+owns a neighbor graph independent of the model graph. See the
+[dispersion guide](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/user/dispersion_corrections.md)
+for D2, damping choices, cutoffs and skin, diagnostics, and limitations. The
+deprecated `symmetrix-xl[dispersion]` extra remains an empty compatibility
+extra; ordinary `symmetrix-xl` already contains the native implementation.
+
 Direct execution is the default for supported compact models. Two-interaction
 models compile or reuse a precision- and backend-specific artifact and fail
 clearly when it cannot be produced or loaded. Admitted single-layer models use
 built-in direct execution without an R1 artifact; capacity planning may still
-compile or load specialized M0/R0 operator modules. Use
-`streamed_edges="non-compiled"` only as a compiler-free compatibility or
-diagnostic mode.
+compile or load specialized M0/R0 operator modules. Use mace-torch when a
+reference implementation is needed.
 
 A cold CPU specialization requires a C++20 compiler at runtime. CUDA
 specialization uses NVRTC from the backend package's declared NVIDIA
@@ -277,7 +284,40 @@ symmetrix_prepare_jit_host_artifact \
 
 The cache contains executable code and must not be writable by other users.
 Generated artifacts are specific to the model contract, precision, backend,
-compiler/runtime identity, and host or GPU target.
+compiler/runtime identity, and host or GPU target. On Linux, the cache
+filesystem must support `renameat2(..., RENAME_NOREPLACE)` (local ext4 and
+tmpfs do). Some network filesystems, including parastor and Lustre deployments
+on older kernels, do not. Prefer node-local storage such as `/dev/shm`; when
+that is not available, `SYMMETRIX_JIT_PUBLISH=lock-fallback` opts into a weaker
+lock-file publication path with a small cross-process race window.
+
+## Staged execution
+
+Staged execution is an opt-in for supported compact models. For a host run
+with `srtio3-mace.json`, preview the bundle and optionally warm the cache:
+
+```bash
+symmetrix prepare srtio3-mace.json --stages --backend host --precision float32 --dry-run
+symmetrix prepare srtio3-mace.json --stages --backend host --precision float32
+```
+
+```python
+from symmetrix import Symmetrix
+
+calc = Symmetrix(
+    "srtio3-mace.json", dtype="float32", execution_pipeline="staged"
+)
+print(calc.staged_mechanism, calc.staged_recipe, calc.staged_target)
+```
+
+Attach `calc` to an ASE structure, or pass independent structures to
+`calc.evaluate_batch` (supported across all five model families on admitted
+whole-module and staged routes). For repeated trajectory batches, see
+`symmetrix.JoinedBatchEvaluator`. Staged device targets follow the loaded
+device on implemented routes. See the
+[staged ASE quickstart](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/user/getting_started.md#3-opt-in-to-staged-execution)
+and [CLI reference](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/reference/cli.md#symmetrix-prepare)
+for family, precision, and cache options.
 
 ## MACEField
 
@@ -322,9 +362,9 @@ and execution mode.
 
 ## LAMMPS
 
-LAMMPS integration is provided by `pair_symmetrix`. It does not embed Python or
-compile model-specific code at runtime, so required host or device artifacts
-must be prepared before launch. See the
+LAMMPS integration is provided by `pair_symmetrix`. Whole-module recipes may
+require prebuilt host or device artifacts. The staged pair style can compile
+missing stages in the private user cache when its policy allows it. See the
 [LAMMPS guide](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/user/lammps.md)
 for installation, artifact preparation, precision, and MPI requirements.
 
@@ -358,22 +398,25 @@ Detailed diagnostic guidance is available in the
 
 ## Development
 
-From a recursive source checkout:
+Use the fingerprinted Python 3.12 editable route in the
+[developer build guide](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/developer/build_and_test.md),
+then run the desired test profile:
 
 ```bash
-test -x .venv/bin/python || uv venv .venv
-source .venv/bin/activate
-uv pip install scikit-build-core pybind11 ninja
-source_fingerprint=$(python -c 'from pathlib import Path; from tools._symmetrix_build.source_provenance import symmetrix_source_fingerprint; print(symmetrix_source_fingerprint(Path.cwd()))')
-uv pip install --no-build-isolation --reinstall-package symmetrix-xl \
-  -e "./symmetrix[test]" \
-  --config-setting="cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256=$source_fingerprint"
-pytest symmetrix/test
+# Default internal verification profile (excluding matrix-expanded extended cases).
+pytest -m "not extended" symmetrix/test
+# Matrix-expanded coverage only, when needed.
+pytest -m extended symmetrix/test
+# Full compact plus extended suite.
+# pytest symmetrix/test
 uvx pre-commit run --all-files
 ```
 
-Keep CPU, CUDA, HIP, and LAMMPS builds in separate environments and build
-directories.
+Keep CPU, CUDA, HIP, and LAMMPS builds in separate build directories. The CPU
+frontend and architecture-qualified accelerator add-ons may coexist in one
+virtual environment; select the backend with `SYMMETRIX_BACKEND` before import
+and use a fresh process for each backend. Use separate environments for
+comparison packages or conflicting toolchains.
 
 ## License
 

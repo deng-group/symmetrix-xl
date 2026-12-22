@@ -146,6 +146,38 @@ def test_classifier_uses_only_semantic_evidence(analyzer, name, category):
             "edge_reverse_harmonic",
         ),
         ("symmetrix_execution_mh1_node_pre_forward_kernel_0", "node_forward"),
+        (
+            "symmetrix_execution_mh1_node_tiled_l1_forward_product_linear",
+            "product_forward",
+        ),
+        (
+            "symmetrix_execution_mh1_node_post_finalize_kernel_1",
+            "readout_forward_fused",
+        ),
+        (
+            "symmetrix_execution_mh1_node_tiled_l1_reverse_product_linear",
+            "product_reverse",
+        ),
+        (
+            "symmetrix_execution_mh1_node_post_readout_kernel_1",
+            "readout_reverse_fused",
+        ),
+        (
+            "symmetrix_execution_mh1_split_node_tiled_l1_forward_product_linear_block_1",
+            "product_forward",
+        ),
+        (
+            "symmetrix_execution_mh1_split_post_finalize_kernel_1",
+            "readout_forward_fused",
+        ),
+        (
+            "symmetrix_execution_mh1_split_node_tiled_l1_reverse_product_linear_block_1",
+            "product_reverse",
+        ),
+        (
+            "symmetrix_execution_mh1_split_post_readout_kernel_0",
+            "readout_reverse_fused",
+        ),
         ("symmetrix_execution_mh1_node_tiled_l1_reverse_gate", "node_reverse"),
         (
             "symmetrix_execution_mh1_node_tiled_l0_reverse_readout",
@@ -160,6 +192,13 @@ def test_mh1_generated_phases_are_distinct(analyzer, name, category):
 @pytest.mark.parametrize(
     ("name", "stage"),
     [
+        ("symmetrix/mh1/R0+A0/forward", "r0_forward"),
+        ("symmetrix/mh1/M0+H1/forward", "m0_forward"),
+        ("symmetrix/mh1/R1+A1/reverse", "r1_reverse"),
+        ("symmetrix/mh1/M1+H2/reverse", "m1_reverse"),
+        ("symmetrix/mh1/R2+A2/forward", "r2_forward"),
+        ("symmetrix/mh1/M2+H3/reverse", "m2_reverse"),
+        # Existing reports retain the original owner-only spelling.
         ("symmetrix/mh1/R0/forward", "r0_forward"),
         ("symmetrix/mh1/M0/forward", "m0_forward"),
         ("symmetrix/mh1/R1/reverse", "r1_reverse"),
@@ -281,7 +320,7 @@ def test_marker_trace_resolves_nested_spline_kernels(analyzer, tmp_path):
         [
             {
                 "Domain": "MARKER_CORE_RANGE_API",
-                "Function": "symmetrix/mh1/R1/forward",
+                "Function": "symmetrix/mh1/R1+A1/forward",
                 "Process_Id": 7,
                 "Thread_Id": 8,
                 "Correlation_Id": 10,
@@ -313,6 +352,8 @@ def test_marker_trace_resolves_nested_spline_kernels(analyzer, tmp_path):
 
     stages = {record["stage"]: record for record in summary["mh1_stages"]["stages"]}
     assert stages["r1_forward"]["duration_ns"] == 300
+    assert stages["r1_forward"]["standard_symbol"] == "R1+A1"
+    assert stages["r1_forward"]["display_name"] == "R1+A1 forward"
     assert summary["mh1_stages"]["unassigned"]["duration_ns"] == 0
     assert summary["kernels"][0]["mh1_stage"] == "r1_forward"
 
@@ -423,3 +464,59 @@ def test_cli_writes_json_and_prints_table(analyzer, tmp_path, capsys):
     document = json.loads(output.read_text(encoding="utf-8"))
     assert document["schema"] == "symmetrix.rocprof-kernel-summary"
     assert document["kernels"][0]["name"] == "unknown, templated<one, two>"
+
+
+def test_les_profile_categories_report_per_evaluation(analyzer, tmp_path):
+    path = tmp_path / "les.csv"
+    _write_csv(
+        path,
+        ["Name", "Calls", "TotalDurationNs"],
+        [
+            {"Name": "LES reciprocal table", "Calls": 1, "TotalDurationNs": 100},
+            {"Name": "LES structure factors", "Calls": 4, "TotalDurationNs": 800},
+            {"Name": "LES periodic atom outputs", "Calls": 4, "TotalDurationNs": 1200},
+            {
+                "Name": "LES analytic reciprocal strain",
+                "Calls": 4,
+                "TotalDurationNs": 400,
+            },
+            {"Name": "LES charge readout gradient", "Calls": 8, "TotalDurationNs": 800},
+            {"Name": "LES compose adjoints", "Calls": 4, "TotalDurationNs": 200},
+        ],
+    )
+    summary = analyzer.summarize(path, evaluation_count=4)
+    categories = {item["category"]: item for item in summary["les_stage_categories"]}
+    assert summary["selected_evaluation_count"] == 4
+    assert categories["structure_factors"]["calls_per_evaluation"] == 1
+    assert categories["atom_outputs"]["duration_ns_per_evaluation"] == 300
+    assert "assemble_maceles" in categories
+    assert categories["assemble_maceles"]["display_name"] == "assemble MACELES"
+    assert categories["structure_factors"]["display_name"].startswith("LES stage:")
+
+
+def test_les_profile_rejects_dispersion_kernel(analyzer, tmp_path):
+    path = tmp_path / "bad-les.csv"
+    _write_csv(
+        path,
+        ["Name", "Calls", "TotalDurationNs"],
+        [{"Name": "D3 reciprocal kernel", "Calls": 1, "TotalDurationNs": 20}],
+    )
+    with pytest.raises(analyzer.AnalysisError, match="dispersion"):
+        analyzer.summarize(path, evaluation_count=1)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [{"Name": "unrelated kernel", "Calls": 1, "TotalDurationNs": 20}],
+        [
+            {"Name": "LES structure factors", "Calls": 1, "TotalDurationNs": 20},
+            {"Name": "LES periodic atom outputs", "Calls": 1, "TotalDurationNs": 20},
+        ],
+    ],
+)
+def test_les_profile_rejects_missing_steady_state_categories(analyzer, tmp_path, rows):
+    path = tmp_path / "incomplete-les.csv"
+    _write_csv(path, ["Name", "Calls", "TotalDurationNs"], rows)
+    with pytest.raises(analyzer.AnalysisError, match="missing.*LES categories"):
+        analyzer.summarize(path, evaluation_count=1)

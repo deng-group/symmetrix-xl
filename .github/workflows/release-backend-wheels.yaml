@@ -28,6 +28,21 @@ on:
         required: true
         default: false
         type: boolean
+      stage_package_model:
+        description: >-
+          Checkout-relative model JSON for an optional standalone stage package
+          (empty disables it). Runs only after the native wheel build.
+        required: false
+        default: ""
+        type: string
+      stage_package_pipeline:
+        description: Pipeline for the optional stage package
+        required: false
+        default: mh0
+        type: choice
+        options:
+          - mh0
+          - mh1
 
 permissions:
   contents: read
@@ -39,9 +54,24 @@ env:
   OPENBLAS_SHA256: "38240eee1b29e2bde47ebb5d61160207dc68668a54cac62c076bb5032013b1eb"
 
 jobs:
+  release-metadata:
+    name: Verify release metadata and publication ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-metadata
+        with:
+          publish_pypi: ${{ inputs.publish_pypi }}
+
   build-cpu-v4:
     name: Build cpu avx512 ${{ matrix.python }}
+    needs: release-metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     container: quay.io/pypa/manylinux_2_28_x86_64
     strategy:
       fail-fast: false
@@ -86,6 +116,10 @@ jobs:
           ldconfig -p | grep -q 'libopenblas\.so'
 
       - name: Build the x86-64-v4 add-on wheel
+        env:
+          # The manylinux container may not expose usable Git metadata. Keep
+          # the descriptor bound to the exact checked-out release commit.
+          SYMMETRIX_RELEASE_SOURCE_COMMIT: ${{ github.sha }}
         run: |
           export PATH="/opt/python/${{ matrix.python }}/bin:/usr/local/bin:$PATH"
           export CMAKE_PREFIX_PATH=/usr/local/openblas
@@ -93,14 +127,69 @@ jobs:
           export LD_LIBRARY_PATH=/usr/local/openblas/lib
           python tools/symmetrix_build.py wheel-matrix \
             --target cpu:avx512 \
+            --prebuilt-operator-artifacts r0 \
+            --build-root /tmp/symmetrix-cpu-addon-build \
             --wheel-dir dist
+
+      - name: Build optional standalone stage package
+        if: ${{ inputs.stage_package_model != '' }}
+        env:
+          STAGE_PACKAGE_MODEL: ${{ inputs.stage_package_model }}
+          STAGE_PACKAGE_PIPELINE: ${{ inputs.stage_package_pipeline }}
+        run: |
+          set -euo pipefail
+          export PATH="/opt/python/${{ matrix.python }}/bin:/usr/local/bin:$PATH"
+          test -n "${STAGE_PACKAGE_MODEL}"
+          test -f "${STAGE_PACKAGE_MODEL}"
+          # The standalone tool is a product of the native build above; it is
+          # never a configure/build dependency. Refuse to run without it.
+          wheel="$(ls dist/*.whl)"
+          # --host-target is key-bearing: every packaged stage key records the
+          # selected host tier, so a consuming process must select the same
+          # tier (SYMMETRIX_JIT_HOST_TARGET=portable here). Omitting the flag
+          # records the default automatic tier, which is what an unconfigured
+          # consumer requests.
+          python tools/symmetrix_build.py stage-package \
+            --model "${STAGE_PACKAGE_MODEL}" \
+            --pipeline "${STAGE_PACKAGE_PIPELINE}" \
+            --target host \
+            --host-target portable \
+            --output-root /tmp/symmetrix-stage-package \
+            --cache-root /tmp/symmetrix-stage-package-cache \
+            --stage-jobs 4 \
+            --build-root /tmp/symmetrix-cpu-addon-build \
+            --wheel "${wheel}" \
+            --output-wheel dist/staged.whl
+          mv dist/staged.whl "${wheel}"
 
       - name: Repair the wheel to manylinux
         run: |
           /opt/python/${{ matrix.python }}/bin/python -m pip install auditwheel
           auditwheel show dist/*.whl
-          auditwheel repair dist/*.whl -w dist-repaired --plat manylinux_2_28_x86_64
+          auditwheel repair dist/*.whl -w dist-grafted --plat manylinux_2_28_x86_64
+          grafted_wheels=(dist-grafted/*.whl)
+          if [ "${#grafted_wheels[@]}" -ne 1 ] || [ ! -f "${grafted_wheels[0]}" ]; then
+            echo "expected exactly one auditwheel-repaired wheel" >&2
+            exit 1
+          fi
+          /opt/python/${{ matrix.python }}/bin/python tools/repair_cpu_wheel_runtime.py \
+            --wheel "${grafted_wheels[0]}" \
+            --build-root /tmp/symmetrix-cpu-addon-build \
+            --output-dir dist-repaired
           ls -lh dist-repaired
+
+      - name: Audit repaired wheel
+        run: |
+          set -euo pipefail
+          repaired_wheels=(dist-repaired/*.whl)
+          if [ "${#repaired_wheels[@]}" -ne 1 ] || [ ! -f "${repaired_wheels[0]}" ]; then
+            echo "expected exactly one repaired wheel" >&2
+            exit 1
+          fi
+          /opt/python/${{ matrix.python }}/bin/python \
+            tools/check_wheel_contents.py "${repaired_wheels[0]}" --require-cpu-runtime
+          /opt/python/${{ matrix.python }}/bin/python \
+            -m auditwheel show "${repaired_wheels[0]}"
 
       - name: Layout sentinels
         run: |
@@ -131,14 +220,19 @@ jobs:
           print("wheel layout OK:", wheel)
           PY
 
-      - name: Install wheel and prove AVX-512 codegen
+      - name: Install repaired wheel and prove metadata, catalog, and AVX-512 codegen
         run: |
           set -euo pipefail
           export PATH="/opt/python/${{ matrix.python }}/bin:/usr/local/bin:$PATH"
           python -m venv /tmp/wheelcheck
+          /tmp/wheelcheck/bin/pip install numpy
           /tmp/wheelcheck/bin/pip install --no-deps dist-repaired/*.whl
           /tmp/wheelcheck/bin/python - <<'PY'
+          import hashlib
           import importlib.metadata as md
+          import json
+          import re
+          from pathlib import Path
 
           dist = md.distribution("symmetrix-xl-cpu-avx512")
           requires = dist.requires or []
@@ -155,7 +249,98 @@ jobs:
           assert points[0].value == "symmetrix_backend_cpu_avx512", points
           files = {str(item) for item in dist.files or []}
           assert "symmetrix_backend_cpu_avx512/__init__.py" in files, sorted(files)[:8]
-          print("installed wheel metadata OK")
+          package_root = Path(
+              dist.locate_file("symmetrix_backend_cpu_avx512")
+          ).resolve()
+          descriptor = json.loads((package_root / "backend.json").read_text())
+          assert descriptor["selector"] == "cpu-avx512", descriptor
+          assert descriptor["architecture"] == "x86-64-v4", descriptor
+          catalog_path = package_root / "_operator_artifacts/catalog.json"
+          catalog_bytes = catalog_path.read_bytes()
+          catalog = json.loads(catalog_bytes)
+          artifacts = catalog["artifacts"]
+          prebuilt = descriptor.get("prebuilt_operator_artifacts")
+          if not isinstance(prebuilt, dict):
+              # Descriptors do not carry the summary yet; the plan comparison
+              # below is the independent provenance anchor, this block only
+              # keeps the catalog self-consistent.
+              prebuilt = {
+                  "backend": "host",
+                  "target": "host-isa-x86-64-v4",
+                  "artifact_count": len(artifacts),
+                  "catalog_sha256": hashlib.sha256(catalog_bytes).hexdigest(),
+              }
+          else:
+              assert prebuilt["mode"] == "r0", prebuilt
+          assert prebuilt["backend"] == "host", prebuilt
+          assert prebuilt["target"] == "host-isa-x86-64-v4", prebuilt
+          assert prebuilt["artifact_count"] == len(artifacts), prebuilt
+          assert {
+              item["identity"]["backend"] for item in artifacts
+          } == {"host"}, catalog
+          assert {
+              item["identity"]["target"] for item in artifacts
+          } == {"host-isa-x86-64-v4"}, catalog
+          catalog_hashes = {
+              item["build_provenance"]["source_content_sha256"]
+              for item in artifacts
+          }
+          assert len(catalog_hashes) == 1, catalog
+          assert (
+              "sha256:" + descriptor["source_content_sha256"]
+              in catalog_hashes
+          ), descriptor
+          import sys
+
+          sys.path.insert(0, "tools")
+          from _symmetrix_build.prebuilt_operator_artifacts import (
+              plan_foundation_operator_artifacts,
+          )
+
+          plan = plan_foundation_operator_artifacts(
+              manifest_path=Path(
+                  "symmetrix/source/symmetrix/foundation_operator_manifest.json"
+              ),
+              mode="r0",
+              backend="host",
+              target="host-isa-x86-64-v4",
+              source_content_sha256=descriptor["source_content_sha256"],
+              floating_point_policy="strict",
+          )
+          planned_ids = sorted(a["artifact_id"] for a in plan["artifacts"])
+          catalog_ids = sorted(
+              item["identity"]["artifact_id"] for item in artifacts
+          )
+          assert catalog_ids == planned_ids, (
+              f"catalog/planned artifact sets differ: {len(catalog_ids)} vs "
+              f"{len(planned_ids)}"
+          )
+          assert {
+              item["build_provenance"]["source_content_sha256"]
+              for item in artifacts
+          } == {"sha256:" + descriptor["source_content_sha256"]}, catalog
+          assert prebuilt["catalog_sha256"] == hashlib.sha256(
+              catalog_bytes
+          ).hexdigest(), prebuilt
+          stage_root = package_root / "_stage_artifacts"
+          if stage_root.is_dir():
+              entries = sorted(stage_root.iterdir())
+              assert entries, "installed stage root is empty"
+              for entry in entries:
+                  assert re.fullmatch(r"[0-9a-f]{64}", entry.name), entry.name
+                  members = {member.name for member in entry.iterdir()}
+                  manifest = json.loads((entry / "manifest.json").read_text())
+                  artifact = manifest["artifact"]["name"]
+                  assert members == {"manifest.json", artifact}, members
+                  assert manifest["source_identity"]["stage_key"] == entry.name
+                  assert hashlib.sha256(
+                      (entry / artifact).read_bytes()
+                  ).hexdigest() == manifest["artifact"]["sha256"]
+                  assert not any(
+                      member.suffix in {".cpp", ".cu", ".cuh"}
+                      for member in entry.iterdir()
+                  ), members
+          print("installed repaired wheel metadata, catalog, and stages OK")
           PY
           so="$(find /tmp/wheelcheck -type f -name '_native_cpu_avx512*.so' | head -n 1)"
           test -n "$so"
@@ -163,6 +348,66 @@ jobs:
             echo "no AVX-512 vector code found in $so"; exit 1;
           }
           echo "AVX-512 codegen sentinel OK: $so"
+
+      - name: Probe AVX-512 runtime when host supports x86-64-v4
+        run: |
+          set -euo pipefail
+          cpu_flags=""
+          while IFS= read -r line; do
+            if [[ "$line" == flags* ]]; then
+              cpu_flags="${line#*: }"
+              break
+            fi
+          done < /proc/cpuinfo
+          missing_flags=()
+          for flag in avx512f avx512bw avx512cd avx512dq avx512vl; do
+            if ! grep -qw "$flag" <<<"$cpu_flags"; then
+              missing_flags+=("$flag")
+            fi
+          done
+          if [ "${#missing_flags[@]}" -ne 0 ]; then
+            echo "Skipping x86-64-v4 runtime probe; host lacks: ${missing_flags[*]}"
+            exit 0
+          fi
+          /tmp/wheelcheck/bin/python - <<'PY'
+          import importlib
+
+          native = importlib.import_module(
+              "symmetrix_backend_cpu_avx512._native_cpu_avx512"
+          )
+          build_info = native._backend_build_info()
+          prebuilt = build_info["prebuilt_operator_artifacts"]
+          assert prebuilt["mode"] == "r0", prebuilt
+          assert prebuilt["backend"] == "host", prebuilt
+          assert prebuilt["target"] == "host-isa-x86-64-v4", prebuilt
+          import json as _json
+          from pathlib import Path as _Path
+
+          import symmetrix_backend_cpu_avx512 as _backend_pkg
+
+          _catalog = _json.loads(
+              (
+                  _Path(_backend_pkg.__file__).parent
+                  / "_operator_artifacts/catalog.json"
+              ).read_text()
+          )
+          assert prebuilt["artifact_count"] == len(
+              _catalog["artifacts"]
+          ), (prebuilt, len(_catalog["artifacts"]))
+          stage = build_info.get("stage_artifacts") or {}
+          if stage.get("present"):
+              assert stage["artifact_count"] == len(stage["stages"]), stage
+              assert stage["installed_bytes"] == sum(
+                  item["artifact_bytes"] for item in stage["stages"]
+              ), stage
+              assert set(stage["pipeline_counts"]) <= {"mh0", "mh1"}, stage
+          native._init_kokkos()
+          try:
+              assert native._kokkos_default_execution_space() == "OpenMP"
+          finally:
+              native._finalize_kokkos()
+          print("installed repaired wheel AVX-512 runtime OK")
+          PY
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
@@ -176,6 +421,7 @@ jobs:
     if: inputs.publish_pypi
     needs: build-cpu-v4
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment:
       name: pypi
     permissions:

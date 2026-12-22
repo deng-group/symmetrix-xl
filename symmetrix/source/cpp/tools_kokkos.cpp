@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -32,10 +33,14 @@
 #include "tools_kokkos.hpp"
 #include "device_backend.hpp"
 #include "device_environment.hpp"
+#include "dispersion_parameter_provenance.hpp"
+#include "dispersion_parameters.hpp"
+#include "host_blocked_gemm.hpp"
 #include "host_dense_kernels.hpp"
 #include "host_worker_blas.hpp"
 #include "neighbor_graph_kokkos.hpp"
 #include "openmp_build_metadata.hpp"
+#include "openmp_runtime_identity.hpp"
 #include "cblas.hpp"
 
 namespace py = pybind11;
@@ -51,39 +56,7 @@ std::string canonical_path(const std::string& path)
     return error ? path : canonical.string();
 }
 
-bool files_are_byte_identical(
-    const std::string& first_path, const std::string& second_path)
-{
-    if (first_path.empty() || second_path.empty())
-        return false;
-    if (first_path == second_path)
-        return true;
-    std::error_code error;
-    const auto first_size = std::filesystem::file_size(first_path, error);
-    if (error)
-        return false;
-    const auto second_size = std::filesystem::file_size(second_path, error);
-    if (error || first_size != second_size)
-        return false;
-    std::ifstream first(first_path, std::ios::binary);
-    std::ifstream second(second_path, std::ios::binary);
-    if (!first || !second)
-        return false;
-    constexpr std::size_t buffer_size = 64*1024;
-    std::vector<char> first_buffer(buffer_size);
-    std::vector<char> second_buffer(buffer_size);
-    while (first && second) {
-        first.read(first_buffer.data(), first_buffer.size());
-        second.read(second_buffer.data(), second_buffer.size());
-        const auto count = first.gcount();
-        if (count != second.gcount()
-                || !std::equal(
-                    first_buffer.begin(), first_buffer.begin()+count,
-                    second_buffer.begin()))
-            return false;
-    }
-    return first.eof() && second.eof();
-}
+
 
 struct OpenMPWorkerRecord {
     int thread_id = -1;
@@ -167,6 +140,24 @@ py::dict host_blas_runtime_info_dict()
         symmetrix::host_dense_backend_requested_policy());
     result["dense_selected_backend"] = std::string(
         symmetrix::host_dense_backend_selected_backend());
+    // The staged foundation GEMM policy the blocked-kernel knob requests, and
+    // whether the worker rule selects it at the initialized host execution
+    // space's concurrency (the double-precision walk never requests a blocked
+    // selection regardless of this flag). The worker count is only known once
+    // Kokkos is initialized, so nothing is guessed before that.
+    result["foundation_gemm_blocked_policy"] = std::string(
+        symmetrix::host_blocked_gemm_requested_policy());
+    if constexpr (std::is_same_v<
+            Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>) {
+        if (Kokkos::is_initialized())
+            result["foundation_gemm_blocked_selected"] =
+                symmetrix::host_blocked_gemm_selected(
+                    Kokkos::DefaultExecutionSpace().concurrency());
+        else
+            result["foundation_gemm_blocked_selected"] = py::none();
+    } else {
+        result["foundation_gemm_blocked_selected"] = py::none();
+    }
 #if defined(__unix__) || defined(__APPLE__)
     const auto library_path = symmetrix_blas_cblas_library_path();
     if (library_path.empty())
@@ -265,6 +256,88 @@ void warn_non_openmp_openblas()
 #endif
 }
 
+py::dict dispersion_parameter_summary(
+    const std::string& method,
+    const std::string& damping,
+    const std::string& functional)
+{
+    const symmetrix::dispersion::DampingParameters* parameters = nullptr;
+    py::dict table_shapes;
+    int supported_atomic_number = 0;
+    if (method == "d2" && damping == "zero") {
+        parameters = &symmetrix::dispersion::lookup_d2_parameters(functional).parameters;
+        supported_atomic_number = symmetrix::dispersion::d2_max_atomic_number;
+        table_shapes["r0"] = std::vector<int>{87, 87};
+        table_shapes["c6"] = std::vector<int>{87, 87};
+    } else if (method == "d3") {
+        parameters = &symmetrix::dispersion::lookup_d3_parameters(
+            damping, functional).parameters;
+        supported_atomic_number = symmetrix::dispersion::d3_max_atomic_number;
+        table_shapes["c6"] = std::vector<int>{95, 95, 5, 5, 3};
+        table_shapes["r0"] = std::vector<int>{95, 95};
+        table_shapes["rcov"] = std::vector<int>{95};
+        table_shapes["r2r4"] = std::vector<int>{95};
+    } else {
+        throw std::invalid_argument(
+            "unsupported dispersion parameter combination: method="+method
+            +", damping="+damping+", functional="+functional);
+    }
+
+    py::dict scalar_parameters;
+    scalar_parameters["s6"] = parameters->s6;
+    scalar_parameters["rs6"] = parameters->rs6;
+    scalar_parameters["s18"] = parameters->s18;
+    if (method == "d3")
+        scalar_parameters["rs18"] = parameters->rs18;
+    scalar_parameters["alp"] = parameters->alp;
+
+    py::dict source_hashes;
+    for (const auto& entry : symmetrix::dispersion::provenance::source_hashes)
+        source_hashes[py::str(std::string(entry.path))] =
+            py::str(std::string(entry.sha256));
+
+    py::dict generator;
+    generator["name"] =
+        std::string(symmetrix::dispersion::provenance::generator_name);
+    generator["schema"] =
+        std::string(symmetrix::dispersion::provenance::generator_schema);
+    generator["version"] =
+        std::string(symmetrix::dispersion::provenance::generator_version);
+
+    py::dict conversion_constants;
+    for (const auto& entry : symmetrix::dispersion::provenance::conversion_constants) {
+        py::dict constant;
+        constant["value"] = entry.value;
+        constant["units"] = std::string(entry.units);
+        conversion_constants[py::str(std::string(entry.name))] = std::move(constant);
+    }
+
+    py::dict kernel_constants;
+    kernel_constants["bohr_to_angstrom"] =
+        symmetrix::dispersion::bohr_to_angstrom;
+
+    py::dict result;
+    result["schema"] = std::string(symmetrix::dispersion::provenance::schema);
+    result["upstream_version"] =
+        std::string(symmetrix::dispersion::provenance::upstream_version);
+    result["upstream_tag"] =
+        std::string(symmetrix::dispersion::provenance::upstream_tag);
+    result["upstream_commit"] =
+        std::string(symmetrix::dispersion::provenance::upstream_commit);
+    result["license"] =
+        std::string(symmetrix::dispersion::provenance::license);
+    result["attribution"] =
+        std::string(symmetrix::dispersion::provenance::attribution);
+    result["source_hashes"] = std::move(source_hashes);
+    result["generator"] = std::move(generator);
+    result["conversion_constants"] = std::move(conversion_constants);
+    result["kernel_constants"] = std::move(kernel_constants);
+    result["supported_atomic_number"] = supported_atomic_number;
+    result["table_shapes"] = std::move(table_shapes);
+    result["parameters"] = std::move(scalar_parameters);
+    return result;
+}
+
 py::dict concurrent_host_blas_stress(
     const int worker_count, const int iterations, const int size)
 {
@@ -349,45 +422,9 @@ bool is_openmp_runtime(const std::string& path)
         || starts_with("vcomp");
 }
 
-bool is_auditwheel_copy_of_expected_runtime(const std::string& path)
-{
-    auto filename = std::filesystem::path(path).filename().string();
-    const auto so = filename.find(".so");
-    const auto dash = filename.rfind('-', so);
-    if (so == std::string::npos || dash == std::string::npos
-        || so-dash-1 != 8)
-        return false;
-    auto prefix = filename.substr(dash+1, 8);
-    std::transform(prefix.begin(), prefix.end(), prefix.begin(),
-        [] (const unsigned char value) { return std::tolower(value); });
-    if (!std::all_of(prefix.begin(), prefix.end(), [] (const unsigned char value) {
-            return std::isxdigit(value);
-        }))
-        return false;
-    auto expected_filename = std::filesystem::path(
-        symmetrix::build::expected_openmp_runtime_path).filename().string();
-    const auto expected_so = expected_filename.find(".so");
-    if (expected_so == std::string::npos)
-        return false;
-    auto loaded_stem = filename.substr(0, dash);
-    auto expected_stem = expected_filename.substr(0, expected_so);
-    std::transform(loaded_stem.begin(), loaded_stem.end(), loaded_stem.begin(),
-        [] (const unsigned char value) { return std::tolower(value); });
-    std::transform(expected_stem.begin(), expected_stem.end(), expected_stem.begin(),
-        [] (const unsigned char value) { return std::tolower(value); });
-    if (loaded_stem != expected_stem)
-        return false;
-    std::string expected_hash =
-        symmetrix::build::expected_openmp_runtime_sha256;
-    std::transform(expected_hash.begin(), expected_hash.end(), expected_hash.begin(),
-        [] (const unsigned char value) { return std::tolower(value); });
-    return expected_hash.rfind(prefix, 0) == 0;
-}
 
-struct OpenMPRuntimeSnapshot {
-    std::string loaded_runtime_path;
-    std::vector<std::string> loaded_openmp_libraries;
-};
+
+using symmetrix::runtime::OpenMPRuntimeSnapshot;
 
 #if defined(__linux__)
 int collect_openmp_library(
@@ -426,24 +463,10 @@ OpenMPRuntimeSnapshot openmp_runtime_snapshot()
 std::vector<std::string> native_openmp_runtime_issues(
     const OpenMPRuntimeSnapshot& snapshot)
 {
-    std::vector<std::string> issues;
-    if (!symmetrix::build::openmp_enabled)
-        return issues;
-    const std::string expected = canonical_path(
-        symmetrix::build::expected_openmp_runtime_path);
-    if (snapshot.loaded_runtime_path.empty())
-        issues.emplace_back("the loaded OpenMP runtime symbol owner is unavailable");
-    else if (!expected.empty()
-            && !files_are_byte_identical(snapshot.loaded_runtime_path, expected)
-            && !is_auditwheel_copy_of_expected_runtime(
-                snapshot.loaded_runtime_path))
-        issues.emplace_back(
-            "loaded OpenMP runtime '"+snapshot.loaded_runtime_path
-            +"' is not byte-identical to build runtime '"+expected+"'");
-    if (snapshot.loaded_openmp_libraries.size() > 1)
-        issues.emplace_back(
-            "multiple OpenMP runtimes are loaded in the process");
-    return issues;
+    return symmetrix::runtime::openmp_runtime_issues(
+        snapshot, symmetrix::build::openmp_enabled,
+        canonical_path(symmetrix::build::expected_openmp_runtime_path),
+        symmetrix::build::expected_openmp_runtime_sha256);
 }
 
 void preflight_openmp_runtime()
@@ -547,6 +570,11 @@ void bind_tools_kokkos(py::module_ &m)
         "_execution_device_execution_environment",
         &execution_device_environment_dict,
         "Return normalized host/CUDA/HIP execution metadata.");
+    m.def(
+        "_dispersion_parameter_summary",
+        &dispersion_parameter_summary,
+        py::arg("method"), py::arg("damping"), py::arg("functional"),
+        "Return private dispersion parameter metadata for qualification tests.");
     m.def(
         "_kokkos_device_sentinel", &kokkos_device_sentinel,
         "Launch and validate a sentinel kernel on the default execution space.");
