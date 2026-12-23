@@ -809,8 +809,9 @@ public:
     Mh1TileV4RuntimeState& ensure_mh1_tile_v4_state();
     void validate_mh1_tile_v4_admission(
         double volume, std::span<const int> pbc, bool include_stress) const;
-    std::pair<std::size_t, std::size_t>
-    mh1_tile_v4_per_unit_workspace_bytes() const;
+    // Deduced (a pair of byte counts): nvcc 13.1 with GCC 13 rejects an
+    // out-of-line definition that spells std::pair<std::size_t, std::size_t>.
+    auto mh1_tile_v4_per_unit_workspace_bytes() const;
     bool maybe_reset_mh1_tile_v4_workspace(
         std::int64_t resolved_tile_atoms, std::size_t memory_budget_bytes);
     void ensure_mh1_tile_v4_workspace(

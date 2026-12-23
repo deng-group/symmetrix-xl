@@ -619,12 +619,11 @@ void MaceBackboneKokkosT<Precision>::validate_mh1_tile_v4_admission(
 }
 
 template <typename Precision>
-std::pair<std::size_t, std::size_t>
-MaceBackboneKokkosT<Precision>::mh1_tile_v4_per_unit_workspace_bytes() const
+auto MaceBackboneKokkosT<Precision>::mh1_tile_v4_per_unit_workspace_bytes() const
 {
     using namespace symmetrix_mh1_tile_v4_detail;
     if (!mh1_walk_plan_)
-        return {4096u, 512u};
+        return std::pair<std::size_t, std::size_t>{4096u, 512u};
     const auto& plan = *mh1_walk_plan_;
     const std::size_t depth = plan.topology.layers;
     const std::size_t s = sizeof(Precision);
@@ -652,7 +651,8 @@ MaceBackboneKokkosT<Precision>::mh1_tile_v4_per_unit_workspace_bytes() const
             checked_mul(static_cast<std::size_t>(num_lm) + 3u, s),
             sizeof(double) * 7u + sizeof(std::int64_t) * 2u
                 + sizeof(std::int32_t) * 6u);
-    return {std::max<std::size_t>(per_node, 256u),
+    return std::pair<std::size_t, std::size_t>{
+        std::max<std::size_t>(per_node, 256u),
         std::max<std::size_t>(per_edge, 64u)};
 }
 
