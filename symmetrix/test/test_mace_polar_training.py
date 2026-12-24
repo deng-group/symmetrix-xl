@@ -100,11 +100,12 @@ def test_local_electron_mlp_gradients_match_finite_differences(
 
 
 def test_gradients_cover_every_node_chunk(polar_model_path, tmp_path):
-    # The Polar chain evaluates at most 2048 nodes per chunk; the gradient
-    # must cover all chunks, not the last one only.
+    # The Polar chain evaluates the nodes in chunks; the gradient must cover
+    # all chunks, not the last one only.
     atoms = _structures()["periodic"].repeat((8, 8, 17))
     assert len(atoms) > 2048
     calculator = Symmetrix(str(polar_model_path), dtype="float64")
+    calculator.evaluator._set_polar_chunk_nodes_limit(2048)
     calculator.evaluator.retain_local_electron_inputs = True
     calculator.calculate(atoms.copy(), ["energy"])
     gradients = np.asarray(calculator.evaluator._local_electron_mlp_energy_gradients())

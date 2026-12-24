@@ -209,6 +209,13 @@ class MacePolarKokkosT final : public MaceBackboneKokkosT<Precision> {
     MacePolarFamilyState<Precision> polar_state_;
     std::size_t whole_model_transaction_count_=0;
     std::vector<std::size_t> pme_batch_groups_, batch_groups_;
+    // Atoms per pass through the atom-local networks. Larger chunks launch
+    // fewer device kernels but need more workspace memory, which pays off in
+    // single precision only.
+    std::size_t chunk_nodes_limit_ = std::is_same_v<Precision, float>
+        && !std::is_same_v<
+            typename Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>
+        ? 8192 : 2048;
     // A shared call tabulates no more atom-mode pairs than automatic routing
     // admits for one directly summed structure.
     std::size_t batch_pair_limit_ = symmetrix::execution::long_range::
@@ -418,6 +425,12 @@ public:
     const std::vector<std::size_t>& batch_groups() const
     {
         return batch_groups_;
+    }
+    void set_chunk_nodes_limit(std::size_t limit)
+    {
+        if (limit == 0)
+            throw std::invalid_argument("Polar chunk size must be positive.");
+        chunk_nodes_limit_ = limit;
     }
     void set_batch_pair_limit(std::size_t limit)
     {
@@ -894,7 +907,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
             inputs.pme_spline_order=request.pme_spline_order;
             inputs.chunk_nodes=owned>0
                 ?static_cast<int>(
-                    std::min<std::size_t>(owned,std::size_t{2048}))
+                    std::min<std::size_t>(owned,chunk_nodes_limit_))
                 :0;
 
             chain.local_electron_readout().reset_retained_inputs(
@@ -1520,7 +1533,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                 inputs.pme_spline_order=request.pme_spline_order;
                 inputs.chunk_nodes=seg_nodes>0
                     ?static_cast<int>(
-                        std::min<std::size_t>(seg_nodes,std::size_t{2048}))
+                        std::min<std::size_t>(seg_nodes,chunk_nodes_limit_))
                     :0;
 
                 chain.local_electron_readout().set_retained_input_offset(begin);

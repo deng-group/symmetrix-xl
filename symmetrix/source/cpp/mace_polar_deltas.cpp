@@ -1603,6 +1603,7 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
     cls.def("_set_polar_pme_batch_limit", &Evaluator::set_pme_batch_limit);
     cls.def_property_readonly("polar_batch_groups", &Evaluator::batch_groups);
     cls.def("_set_polar_batch_pair_limit", &Evaluator::set_batch_pair_limit);
+    cls.def("_set_polar_chunk_nodes_limit", &Evaluator::set_chunk_nodes_limit);
     cls.def_property_readonly("polar_whole_model_transaction_count",
         &Evaluator::whole_model_transaction_count);
     cls.def_property_readonly("polar_whole_model_reverse_count",
