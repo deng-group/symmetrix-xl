@@ -1033,6 +1033,11 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
             const std::vector<double>& total_spin,
             const ByteArray& external_potential,
             const std::string& polar_electrostatics) {
+            // Batches are evaluated through _evaluate_polar_prepared_batch.
+            if (total_charge.size() != 1 || total_spin.size() != 1)
+                throw std::invalid_argument(
+                    "the granular polar program supports exactly one input "
+                    "system.");
             Chain& chain = evaluator.polar_deltas();
             typename Chain::Inputs inputs;
             inputs.solver_request = execution::long_range::
@@ -1108,6 +1113,11 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
             const ByteArray& external_potential,
             const bool compute_reverse,
             const std::string& polar_electrostatics) {
+            // Batches are evaluated through _evaluate_polar_prepared_batch.
+            if (total_charge.size() != 1 || total_spin.size() != 1)
+                throw std::invalid_argument(
+                    "the granular polar program supports exactly one input "
+                    "system.");
             Chain& chain = evaluator.polar_deltas();
             typename Chain::Inputs inputs;
             inputs.solver_request = execution::long_range::
@@ -1591,6 +1601,8 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
 
     cls.def_property_readonly("polar_pme_batch_groups", &Evaluator::pme_batch_groups);
     cls.def("_set_polar_pme_batch_limit", &Evaluator::set_pme_batch_limit);
+    cls.def_property_readonly("polar_batch_groups", &Evaluator::batch_groups);
+    cls.def("_set_polar_batch_pair_limit", &Evaluator::set_batch_pair_limit);
     cls.def_property_readonly("polar_whole_model_transaction_count",
         &Evaluator::whole_model_transaction_count);
     cls.def_property_readonly("polar_whole_model_reverse_count",
