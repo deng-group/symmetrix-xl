@@ -614,3 +614,78 @@ def test_kokkos_linear_lane_finalization_uses_definition_order_tables(samples):
     assert np.any(permutation != np.arange(permutation.size))
     lane_indexed = (raw_reference[:, permutation] + bias) * output_mask
     assert not np.allclose(expected_lane, lane_indexed, rtol=1e-8, atol=1e-8)
+
+
+@pytest.mark.parametrize("identity_mask", [True, False])
+@pytest.mark.parametrize("samples", [1, 7, 97])
+@pytest.mark.parametrize(
+    ("class_name", "dtype", "rtol"),
+    (("E3LinearKokkos", np.float64, 1e-12), ("E3LinearKokkosFloat", np.float32, 2e-5)),
+)
+def test_packed_backend_matches_dense_products_for_scalar_blocks(
+    class_name, dtype, rtol, samples, identity_mask
+):
+    """Scalar blocks inside wider rows, including one channel fed by two paths."""
+
+    from symmetrix import load_backend
+
+    native = load_backend()
+    if not hasattr(native, class_name):
+        pytest.skip(f"Symmetrix was built without {class_name}")
+    if not native._kokkos_is_initialized():
+        native._init_kokkos()
+    rng = np.random.default_rng(8121)
+    blocks_in, blocks_out = ((3, 0), (2, 1), (2, 0)), ((1, 0), (2, 1), (4, 0))
+    paths = ((0, 0), (2, 0), (1, 1), (0, 2), (2, 2))
+
+    def offsets(blocks):
+        return np.cumsum([0, *(m * (2 * angular + 1) for m, angular in blocks)])
+
+    starts_in, starts_out = offsets(blocks_in), offsets(blocks_out)
+    matrix = np.zeros((starts_in[-1], starts_out[-1]))
+    instructions, weights = [], []
+    for i, o in paths:
+        shape, scale = (blocks_in[i][0], blocks_out[o][0]), float(rng.uniform(0.5, 2))
+        weight = rng.normal(size=shape).astype(dtype)
+        block = scale * np.kron(weight, np.eye(2 * blocks_in[i][1] + 1))
+        matrix[starts_in[i] : starts_in[i + 1], starts_out[o] : starts_out[o + 1]] += (
+            block
+        )
+        instructions.append(
+            {"i_in": i, "i_out": o, "path_weight": scale, "path_shape": list(shape)}
+        )
+        weights.append(weight.ravel())
+    weights = np.concatenate(weights)
+    width = int(starts_out[-1])
+    bias = np.zeros(width) if identity_mask else rng.normal(size=width)
+    mask = np.ones(width) if identity_mask else rng.normal(size=width)
+    module = getattr(native, class_name)(
+        json.dumps(
+            {
+                "irreps_in": "3x0e+2x1o+2x0e",
+                "irreps_out": "1x0e+2x1o+4x0e",
+                "instructions": instructions,
+                "weight": {"shape": [weights.size], "values": weights.tolist()},
+                "bias": {"shape": [width], "values": bias.tolist()},
+                "output_mask": {"shape": [width], "values": mask.tolist()},
+            }
+        )
+    )
+    if hasattr(module, "set_backend"):
+        module.set_backend("packed_gemm")
+    values = rng.normal(size=(samples, starts_in[-1])).astype(dtype)
+    seed = rng.normal(size=(samples, width)).astype(dtype)
+    output = np.asarray(module.evaluate_batch(values.ravel().tolist(), samples))
+    adjoint = np.asarray(module.reverse_batch(seed.ravel().tolist(), samples))
+    np.testing.assert_allclose(
+        output.reshape(samples, -1),
+        (values @ matrix + bias) * mask,
+        rtol=rtol,
+        atol=rtol * 20,
+    )
+    np.testing.assert_allclose(
+        adjoint.reshape(samples, -1),
+        (seed * mask) @ matrix.T,
+        rtol=rtol,
+        atol=rtol * 20,
+    )

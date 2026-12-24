@@ -621,6 +621,52 @@ void E3LinearKokkosT<Precision>::evaluate_generic(
 }
 
 template<typename Precision>
+void E3LinearKokkosT<Precision>::multiply_scalar_block(
+    Kokkos::View<const Precision**,Kokkos::LayoutRight> input,
+    Kokkos::View<Precision**,Kokkos::LayoutRight> output,
+    const Instruction& instruction,const Precision output_scale) const
+{
+    const Kokkos::View<const Precision**,Kokkos::LayoutRight,
+        Kokkos::MemoryUnmanaged> weight(
+            weights.data()+instruction.weight_offset,
+            instruction.input_multiplicity,instruction.output_multiplicity);
+    const Kokkos::View<const Precision**,Kokkos::LayoutRight> source=
+        Kokkos::subview(input,Kokkos::make_pair(std::size_t(0),input.extent(0)),
+            Kokkos::make_pair(instruction.input_offset,
+                instruction.input_offset+instruction.input_multiplicity));
+    const Kokkos::View<Precision**,Kokkos::LayoutRight> target=
+        Kokkos::subview(output,Kokkos::make_pair(std::size_t(0),output.extent(0)),
+            Kokkos::make_pair(instruction.output_offset,
+                instruction.output_offset+instruction.output_multiplicity));
+    KokkosBlas::gemm("N","N",instruction.path_weight,source,weight,
+        output_scale,target);
+}
+
+template<typename Precision>
+void E3LinearKokkosT<Precision>::multiply_scalar_block_transposed(
+    Kokkos::View<const Precision**,Kokkos::LayoutRight> output_adjoint,
+    Kokkos::View<Precision**,Kokkos::LayoutRight> input_adjoint,
+    const Instruction& instruction) const
+{
+    const Kokkos::View<const Precision**,Kokkos::LayoutRight,
+        Kokkos::MemoryUnmanaged> weight(
+            weights.data()+instruction.weight_offset,
+            instruction.input_multiplicity,instruction.output_multiplicity);
+    const Kokkos::View<const Precision**,Kokkos::LayoutRight> source=
+        Kokkos::subview(output_adjoint,
+            Kokkos::make_pair(std::size_t(0),output_adjoint.extent(0)),
+            Kokkos::make_pair(instruction.output_offset,
+                instruction.output_offset+instruction.output_multiplicity));
+    const Kokkos::View<Precision**,Kokkos::LayoutRight> target=
+        Kokkos::subview(input_adjoint,
+            Kokkos::make_pair(std::size_t(0),input_adjoint.extent(0)),
+            Kokkos::make_pair(instruction.input_offset,
+                instruction.input_offset+instruction.input_multiplicity));
+    KokkosBlas::gemm("N","T",instruction.path_weight,source,weight,
+        Precision(1),target);
+}
+
+template<typename Precision>
 void E3LinearKokkosT<Precision>::evaluate_impl(Kokkos::View<const Precision**,Kokkos::LayoutRight> input,Kokkos::View<Precision**,Kokkos::LayoutRight> output,const bool use_scalar_path) const
 {
     if(input.extent(1)!=static_cast<std::size_t>(input_dimension_)
@@ -723,6 +769,41 @@ void E3LinearKokkosT<Precision>::evaluate_impl(Kokkos::View<const Precision**,Ko
                     });
             }
             continue;
+        }
+        if constexpr(!std::is_same_v<
+            typename Kokkos::DefaultExecutionSpace::memory_space,
+            Kokkos::HostSpace>) {
+            // A width-one block is already a samples-by-channels matrix, so
+            // the product needs neither the pack nor the unpack kernel.
+            // KokkosBlas turns a one-column product into a matrix-vector
+            // call that assumes a contiguous result, so a single channel
+            // inside a wider output keeps the packed route.
+            if(instruction.width==1&&(instruction.output_multiplicity>1
+                    ||output.stride(0)==1)) {
+                multiply_scalar_block(input,output,instruction,
+                    fuse_output_finalization&&instruction.first_output_instruction
+                        ?Precision(0):Precision(1));
+                if(fuse_output_finalization&&instruction.last_output_instruction
+                    &&!(active_output_mask_is_identity_&&bias.size()==0)) {
+                    auto mask=output_mask;
+                    auto all_bias=bias;
+                    const int output_offset=instruction.output_offset;
+                    const std::size_t channels=instruction.output_multiplicity;
+                    Kokkos::parallel_for(
+                        "e3 linear scalar finalize",
+                        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                            Kokkos::IndexType<std::size_t>>(0,samples*channels),
+                        KOKKOS_LAMBDA(const std::size_t flat) {
+                            const std::size_t sample=flat/channels;
+                            const int column=output_offset
+                                +static_cast<int>(flat%channels);
+                            output(sample,column)=(output(sample,column)
+                                +(all_bias.size()?all_bias(column):Precision(0)))
+                                *mask(column);
+                        });
+                }
+                continue;
+            }
         }
         const int columns=samples*instruction.width;
         if(workspace_->packed_input.extent(0)
@@ -1719,6 +1800,15 @@ void E3LinearKokkosT<Precision>::reverse_impl(
                     });
             }
             continue;
+        }
+        if constexpr(!std::is_same_v<
+            typename Kokkos::DefaultExecutionSpace::memory_space,
+            Kokkos::HostSpace>) {
+            if(instruction.width==1&&active_output_mask_is_identity_) {
+                multiply_scalar_block_transposed(
+                    output_adjoint,input_adjoint,instruction);
+                continue;
+            }
         }
         const int columns=samples*instruction.width;
         if(workspace_->packed_input.extent(0)
