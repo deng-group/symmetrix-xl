@@ -208,15 +208,6 @@ public:
         bool initialize_input_adjoint,bool use_scalar_path) const;
 private:
     bool use_scalar_backend(std::size_t samples) const;
-    // One path between width-one blocks, applied to the unpacked views.
-    void multiply_scalar_block(
-        Kokkos::View<const Precision**,Kokkos::LayoutRight> input,
-        Kokkos::View<Precision**,Kokkos::LayoutRight> output,
-        const Instruction& instruction,Precision output_scale) const;
-    void multiply_scalar_block_transposed(
-        Kokkos::View<const Precision**,Kokkos::LayoutRight> output_adjoint,
-        Kokkos::View<Precision**,Kokkos::LayoutRight> input_adjoint,
-        const Instruction& instruction) const;
 public:
     // Applies (value + bias) * mask to a lane-major output batch, indexing the
     // definition-order bias and mask tables at each element's node-major
