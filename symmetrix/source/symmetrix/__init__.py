@@ -14,7 +14,7 @@ __version__ = "0.3.0"
 
 _FRONTEND_EXPORTS = {
     "DirectMACEEnergyTrainer": (".training", "DirectMACEEnergyTrainer"),
-    "MacePolarTrainer": (".polar_training", "MacePolarTrainer"),
+    "MacePolarTrainer": (".mace_polar_training", "MacePolarTrainer"),
     "AlchemicalConfig": (".mace_alchemical", "AlchemicalConfig"),
     "AlchemicalPair": (".mace_alchemical", "AlchemicalPair"),
     "ElementMixture": (".mace_alchemical", "ElementMixture"),

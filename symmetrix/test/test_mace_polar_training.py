@@ -99,6 +99,7 @@ def test_local_electron_mlp_gradients_match_finite_differences(
     assert checked >= 8
 
 
+@pytest.mark.extended
 def test_gradients_cover_every_node_chunk(polar_model_path, tmp_path):
     # The Polar chain evaluates at most 2048 nodes per chunk; the gradient
     # must cover all chunks, not the last one only.
@@ -148,7 +149,7 @@ def _labelled(model_path, seed):
 
 
 def test_set_parameters_matches_a_model_with_those_weights(polar_model_path, tmp_path):
-    from symmetrix.polar_training import MacePolarTrainer
+    from symmetrix.mace_polar_training import MacePolarTrainer
 
     trainer = MacePolarTrainer(polar_model_path)
     rng = np.random.default_rng(5)
@@ -205,7 +206,7 @@ def test_gradients_need_retained_inputs(polar_model_path):
     "weights", ((1.0, 0.0), (0.0, 1.0), (1.0, 10.0)), ids=("energy", "forces", "both")
 )
 def test_loss_gradient_matches_a_directional_difference(polar_model_path, weights):
-    from symmetrix.polar_training import MacePolarTrainer
+    from symmetrix.mace_polar_training import MacePolarTrainer
 
     energy_weight, forces_weight = weights
     trainer = MacePolarTrainer(
@@ -227,7 +228,7 @@ def test_loss_gradient_matches_a_directional_difference(polar_model_path, weight
 
 
 def test_training_approaches_a_teacher_model_and_saves_it(polar_model_path, tmp_path):
-    from symmetrix.polar_training import MacePolarTrainer
+    from symmetrix.mace_polar_training import MacePolarTrainer
 
     # Labels from the same model with perturbed MLP weights, which the
     # trainable parameters can fit exactly.
@@ -266,7 +267,7 @@ def test_training_approaches_a_teacher_model_and_saves_it(polar_model_path, tmp_
 
 
 def test_steps_reuse_each_structures_neighbor_list(polar_model_path):
-    from symmetrix.polar_training import MacePolarTrainer
+    from symmetrix.mace_polar_training import MacePolarTrainer
 
     structures = _labelled(polar_model_path, 6)
     trainer = MacePolarTrainer(polar_model_path, learning_rate=1e-5)

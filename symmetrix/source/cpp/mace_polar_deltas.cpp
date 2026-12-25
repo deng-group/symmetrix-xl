@@ -1493,7 +1493,8 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
             const bool include_dipole,
             const std::string& polar_electrostatics,
             const std::array<std::int64_t,3>& pme_mesh,
-            const std::int64_t pme_spline_order) {
+            const std::int64_t pme_spline_order,
+            const bool share_batches) {
             PreparedBatchEvaluationRequest request;
             request.graph_generation=graph_generation;
             request.node_types=std::span<const int>(
@@ -1518,6 +1519,7 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
                 parse_long_range_solver_request(polar_electrostatics);
             request.pme_mesh=pme_mesh;
             request.pme_spline_order=pme_spline_order;
+            request.share_batches=share_batches;
 
             PreparedBatchEvaluationResult evaluation;
             {
@@ -1548,6 +1550,7 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
         py::arg("polar_electrostatics")="auto",
         py::arg("pme_mesh")=std::array<std::int64_t,3>{64,64,64},
         py::arg("pme_spline_order")=6,
+        py::arg("share_batches")=false,
         "Execute a joined-backbone MACE Polar batch over segmented systems.");
     // The MLP has ~10^5 parameters; NumPy arrays cross the binding with one
     // copy, where std::vector would convert element by element through a list.

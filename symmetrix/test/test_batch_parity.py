@@ -1038,7 +1038,8 @@ def test_polar_batch_groups_direct_and_isolated_structures(
         ("auto", [periodic[0], *isolated, periodic[1]], [1, 2, 1]),
     ):
         calc, separate, single = (make_calc(solver) for _ in range(3))
-        separate.evaluator._set_polar_batch_pair_limit(1)
+        assert separate.polar_shared_batches is False
+        calc.polar_shared_batches = True
         rows = calc.evaluate_batch(structures, properties)
         assert calc.evaluator.polar_batch_groups == groups
         separate_rows = separate.evaluate_batch(structures, properties)
@@ -1050,6 +1051,7 @@ def test_polar_batch_groups_direct_and_isolated_structures(
                 check(row[key], expected[key], key)
 
     calc = make_calc("direct_reciprocal")
+    calc.polar_shared_batches = True
     pairs = sum(map(len, periodic)) ** 2
     calc.evaluator._set_polar_batch_pair_limit(pairs)
     calc.evaluate_batch(periodic * 3, ("energy",))

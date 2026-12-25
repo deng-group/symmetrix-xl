@@ -149,6 +149,9 @@ struct PreparedBatchEvaluationRequest {
         execution::long_range::LongRangeSolverRequest::automatic;
     std::array<std::int64_t,3> pme_mesh{64,64,64};
     std::int64_t pme_spline_order=6;
+    // Evaluate compatible directly summed structures in shared chain calls.
+    // Matrix products of another shape round differently, so this is opt-in.
+    bool share_batches=false;
 };
 
 struct PreparedBatchEvaluationResult {
@@ -1473,7 +1476,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                             [](int pbc) { return pbc == 1; })) {
                         ++stop;
                     }
-                } else {
+                } else if (request.share_batches) {
                     stop = chain.batch_end(request.solver_request,
                         request.graph_pbcs, request.cells,
                         request.atom_offsets, g, batch_pair_limit_);
